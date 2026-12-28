@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { advance, digest, initialState, protocol, summary } from './experiment.mjs';
 
+const nextRead = new Map();
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const check = (ok, reason) => { if (!ok) throw new Error(reason); };
 
@@ -61,7 +62,7 @@ export async function researchTick({ file, scope, adapter, secret, clock = Date.
     const startedAt = clock();
     if (before.seq && startedAt - before.state.at < cadence) return summary(before.state, spec);
     const pages = [], bodies = new Map();
-    let budget = 4000000;
+    let budget = Math.min(8000000, adapter.sourceBytes ?? 4000000);
     const signal = AbortSignal.timeout(45000);
     async function read(url) {
       const resource = new URL(url);
@@ -69,7 +70,15 @@ export async function researchTick({ file, scope, adapter, secret, clock = Date.
       check(resource.protocol === 'https:' && !resource.username && !resource.password &&
         Object.hasOwn(adapter.origins, resource.origin) && pages.length < 18, 'market-source-refused');
       await current();
-      const headers = { Accept: 'application/json', 'User-Agent': 'ASSIST/1.0 (https://kalshi.assist.561.group)' };
+      const interval = adapter.intervals?.[resource.origin];
+      if (interval) {
+        const now = Date.now();
+        const slot = Math.max(nextRead.get(resource.origin) ?? 0, now);
+        nextRead.set(resource.origin, slot + interval);
+        if (slot > now) await new Promise(resolve => setTimeout(resolve, slot - now));
+        await current();
+      }
+      const headers = { Accept: 'application/json', 'User-Agent': '561 Group ASSIST/1.0 (ops@561.group)' };
       if (auth) Object.assign(headers, auth(secret));
       const sentAt = clock();
       const bytes = await capture(await fetchImpl(resource, { method: 'GET', signal, redirect: 'error', headers }), budget);
@@ -132,7 +141,8 @@ export function researchReport({ file, scope, adapter: { spec } }) {
       return { at, sources: pages.length, symbol: frame.quote?.symbol ?? frame.result?.symbol,
         bid: frame.quote?.bid, ask: frame.quote?.ask, reason: decision ?? frame.skip ?? failure ?? null };
     });
-    return { ...summary(state, spec), seq, id, ticks };
+    const latest = recent.length ? JSON.parse(recent[0].record).frame : null;
+    return { ...summary(state, spec), seq, id, ticks, issuers: latest?.issuers };
   } finally { db.close(); }
 }
 
@@ -142,7 +152,7 @@ export async function verifyResearch({ file, scope, adapter, environment }) {
   const db = open(file);
   try {
     const { spec } = adapter, stream = streamId(scope, spec);
-    const rows = db.prepare('SELECT * FROM events WHERE stream=? ORDER BY seq').all(stream);
+    const rows = db.prepare('SELECT * FROM events WHERE stream=? ORDER BY seq').iterate(stream);
     let previous = null, state = initialState(spec), seq = 0;
     for (const row of rows) {
       const event = JSON.parse(row.record);

@@ -33,6 +33,28 @@ function fit(rows, width) {
   return matrix.map(row => row[width]);
 }
 
+// Dollar results use actual one-unit fills. The timing control allocates
+// the same number of one-unit attempts uniformly over all fillable events.
+// It is a retrospective diagnostic and never an input into the model.
+export function attribution(rows) {
+  const eligible = rows.filter(r => r.entry.ask <= r.limit && r.entry.fee <= r.fee);
+  const trades = rows.filter(r => r.trade).length;
+  const weight = eligible.length ? trades / eligible.length : 0;
+  const net = r => r.proceeds - r.exitFee - r.entry.ask - r.entry.fee;
+  let cash = 0, peak = 0, drawdown = 0, underwater = 0, duration = 0;
+  for (const r of rows) {
+    if (r.trade) cash += net(r);
+    peak = Math.max(peak, cash);
+    drawdown = Math.max(drawdown, peak - cash);
+    underwater = cash < peak ? underwater + 1 : 0;
+    duration = Math.max(duration, underwater);
+  }
+  const control = eligible.reduce((sum, row) => sum + net(row), 0) * weight;
+  return { realized: cash / unit, uniform: control / unit, incremental: (cash - control) / unit,
+    worstDrawdown: drawdown / unit, underwater: duration, fillable: eligible.length,
+    missed: rows.filter(r => r.missedLimit).length };
+}
+
 function performance(rows) {
   if (!rows.length) return null;
   const returns = rows.map(row => row.trade ? row.active : 0);
@@ -41,7 +63,8 @@ function performance(rows) {
   // These diagnostics have no authority to promote a model to live trading.
   const blocks = [];
   for (let i = 0; i + 5 <= rows.length; i += 5) blocks.push(mean(stressed.slice(i, i + 5)));
-  return { count: rows.length, trades: rows.filter(row => row.trade).length,
+  return { ...attribution(rows), positiveBlocks: blocks.filter(v => v > 0).length, blocks: blocks.length,
+    count: rows.length, trades: rows.filter(row => row.trade).length,
     meanActive: mean(returns), stressed: mean(stressed),
     worstBlock: blocks.length ? Math.min(...blocks) : null,
     priorMse: mean(rows.map(r => (r.prior - r.target) ** 2)),
@@ -177,13 +200,29 @@ export function advance(previous, spec, frame, at) {
 export function summary(state, spec) {
   const count = state.rows.length;
   const last = state.pending ?? state.rows.at(-1);
+  const validation = count >= minimum ? performance(state.rows.slice(protocol.training, minimum)) : null;
+  const holdout = count === end ? performance(state.rows.slice(minimum)) : null;
+  const rejected = validation && (validation.stressed <= 0 || validation.modelMse >= validation.priorMse);
+  const withheld = count >= minimum && !rejected && !holdout;
+  const deficiencies = [];
+  if (state.gaps || state.book.halted) deficiencies.push('Coverage or ledger break');
+  for (const [label, result] of [['Validation', validation], ['Holdout', holdout]]) {
+    if (!result) continue;
+    if (result.realized <= 0) deficiencies.push(label + ' failed to beat cash');
+    if (result.incremental <= 0) deficiencies.push(label + ' failed to improve on uniform entry');
+    if (result.stressed <= 0) deficiencies.push(label + ' lost its advantage after cost stress');
+    if (result.priorMse <= result.modelMse) deficiencies.push(label + ' failed to improve forecast error');
+    if (result.worstBlock <= 0) deficiencies.push(label + ' had a nonpositive five-event block');
+  }
   return { experiment: state.experiment, title: spec.title, at: state.at, decision: state.decision,
-    stage: count < protocol.training ? 'Training' : count < minimum ? 'Validation' : count < end ? 'Holdout' : 'Complete',
+    withheld, deficiencies, assessment: deficiencies.length ? 'Evidence insufficient' :
+      holdout ? 'Needs independent replication' : 'Collecting evidence',
+    stage: rejected ? 'Rejected' : count < protocol.training ? 'Training' : count < minimum ? 'Validation' : count < end ? 'Holdout' : 'Complete',
     symbol: last?.symbol ?? null, prediction: last?.prediction ?? null, forecastUnit: spec.forecastUnit,
     benchmark: spec.benchmark, count, training: protocol.training, gaps: state.gaps, halted: state.book.halted,
-    validation: count >= minimum ? performance(state.rows.slice(protocol.training, minimum)) : null,
-    holdout: count === end ? performance(state.rows.slice(minimum)) : null,
-    pnl: state.book.pnl / unit, fees: state.book.fees / unit, cash: state.book.cash / unit,
+    validation, holdout,
+    pnl: withheld ? null : state.book.pnl / unit, fees: withheld ? null : state.book.fees / unit,
+    cash: withheld ? null : state.book.cash / unit,
     pending: last && state.pending ? (last.entry ? 'Awaiting outcome' : 'Awaiting fill check') : null,
     mode: 'simulation', orderEffect: false, liveApproved: false };
 }

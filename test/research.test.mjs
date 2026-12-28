@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openBooks, reservedCash, transition } from '../src/order-book.mjs';
-import { initialState, advance, protocol, summary, unit } from '../src/experiment.mjs';
+import { attribution, initialState, advance, protocol, summary, unit } from '../src/experiment.mjs';
 import { researchTick, verifyResearch, researchReport } from '../src/research.mjs';
 
 const policy = { ...protocol, expiresAt: 2000 };
@@ -62,13 +62,32 @@ test('forecast is frozen before the holdout, uses subsequent fills, and accounts
     assert.throws(() => advance(state, spec, { result: { symbol: 'X', payout: unit }, rule: 'v2' }, start + 600000));
     state = advance(state, spec, { result: { symbol: 'X', payout: i < 60 ? unit : 0 }, rule: 'v1' }, start + 600000);
     if (i < 89) assert.equal(summary(state, spec).holdout, null);
+    if (i >= 59 && i < 89) assert.equal(summary(state, spec).pnl, null);
   }
   const result = summary(state, spec);
   assert.equal(result.holdout.trades, 30);
+  assert.equal(result.validation.incremental, 0);
+  assert.equal(result.validation.realized, 14.4);
+  assert.equal(result.holdout.worstDrawdown, 15.6);
+  assert.equal(result.holdout.underwater, 30);
+  assert.ok(result.deficiencies.includes('Holdout failed to beat cash'));
+  assert.ok(result.deficiencies.includes('Validation failed to improve on uniform entry'));
   assert.ok(result.holdout.stressed < 0);
   assert.equal(result.liveApproved, false);
   assert.equal(state.book.cash, (10000 * unit) - 60 * 20000);
   assert.deepEqual(state.book.holdings, {});
+});
+
+test('uniform control counts abstentions and excludes unfillable limits, irrespective of subsequent returns', () => {
+  const base = { entry: { ask: unit, fee: 10000 }, limit: unit, fee: 10000, exitFee: 10000 };
+  const rows = [{ ...base, trade: true, proceeds: 2 * unit },
+    { ...base, trade: false, proceeds: unit },
+    { ...base, trade: false, missedLimit: true, limit: unit - 1, proceeds: 100 * unit }];
+  const stats = attribution(rows);
+  assert.equal(stats.uniform, 0.48);
+  assert.equal(stats.incremental, 0.50);
+  assert.equal(stats.missed, 1);
+  assert.equal(stats.fillable, 2);
 });
 
 function fixture(t) {
