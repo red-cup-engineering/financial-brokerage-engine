@@ -21,7 +21,7 @@ const grantFor = overrides => grantBrokerageAuthority({
 });
 const grant = grantFor();
 const read = (resolveAccess, adapter, resources = ['account', 'positions']) =>
-  observeBrokerageAccount({ resolveAccess, adapter, clock, resources });
+  observeBrokerageAccount({ resolveAccess, createAdapter: () => adapter, clock, resources });
 
 test('a contract binds observed capital, authority bounds and account identity', async () => {
   assert.equal(contract.risk.maximumLossAmount, 12);
@@ -74,4 +74,39 @@ test('a read connection refuses cross-venue or malformed evidence before reading
     await assert.rejects(read(() => ({ connection }), reader), /receipt-refused|source-time/);
     assert.equal(calls, 0);
   }
+});
+
+test('the same connection ID cannot switch credentials or terms between reads', async () => {
+  for (const update of [{ credentialReference: 'replacement' }, { expiresAt: validUntil }]) {
+    const connection = { type: 'AccountReadConnection', principal: 'person', venue: 'example',
+      reference: 'ref', expiresAt: null, revoked: false, scopes, credentialReference: 'original' };
+    await assert.rejects(read(() => ({ connection }), {
+      readAccount() {
+        Object.assign(connection, update);
+        return { status: 200, method: 'GET', scope: 'account:read', product: 'example',
+          id: 'source', connection: 'ref', observedAt: clock(), payload: {} };
+      },
+      listPositions() { assert.fail('changed authority reached the venue'); },
+    }), /binding-changed/);
+  }
+});
+
+test('revocation while writing the independent record blocks its release', async () => {
+  const access = structuredClone({ contract, grant });
+  let recorded = false;
+  await assert.rejects(observeBrokerageAccount({
+    clock, resources: ['account'], resolveAccess: () => access,
+    createAdapter: venue => ({
+      readAccount: () => ({ status: 200, method: 'GET', scope: 'account:read', product: venue,
+        id: 'source', grant: grant.id, observedAt: clock(), payload: {} }),
+    }),
+    async record(result, binding) {
+      assert.equal(binding.grant, grant.id);
+      assert.doesNotMatch(JSON.stringify([result, binding]), /private-reference/);
+      recorded = true;
+      access.grant.revoked = true;
+      return 'withheld';
+    },
+  }), /brokerage-authority/);
+  assert.ok(recorded);
 });

@@ -1,6 +1,6 @@
 {
   "name": "@red-cup-engineering/financial-brokerage-engine",
-  "version": "0.1.4-dev.0",
+  "version": "0.1.5-dev.0",
   "type": "module",
   "exports": {
     ".": "./src/engine.mjs",

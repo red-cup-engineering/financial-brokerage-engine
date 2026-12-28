@@ -38,45 +38,55 @@ export function requireBrokerageReadAccess({ contract, grant, connection }, reso
   }
   requireScopes(contract.scopes, scopes);
   requireVenueGrant(grant, contract.venue, scopes, at);
-  return { ...account, contract: contract.id, grant: grant.id, credential: grant.credentialReference };
+  return { ...account, contract: contract.id, grant: grant.id };
 }
 
-/** Read only the requested account resources. Never assume coverage of omitted
- * resources, an atomic snapshot, or authority to place an order. The caller
- * projects venue-specific payloads and retains the original source receipts. */
-export async function observeBrokerageAccount({ resolveAccess, adapter, resources, clock = Date.now }) {
+/**
+ * Resolve once per resource and again before releasing private evidence.
+ * Compare the complete authorization, including terms that may change under
+ * the same reference. Never expose credential references in the observation.
+ */
+export async function observeBrokerageAccount({ resolveAccess, createAdapter, resources, clock = Date.now, record }) {
   const scopesUsed = scopesFor(resources);
   const selected = [...resources];
-  // Refuse an incomplete reader before it can fetch any private data.
-  if (typeof resolveAccess !== 'function' || typeof clock !== 'function'
-      || selected.some(key => typeof adapter?.[reads[key].method] !== 'function')) {
+  if (typeof resolveAccess !== 'function' || typeof createAdapter !== 'function'
+      || typeof clock !== 'function' || (record !== undefined && typeof record !== 'function')) {
     throw new TypeError('brokerage-observation-reader-required');
   }
 
-  let identity;
-  const current = async () => {
+  let original;
+  async function current() {
     const access = structuredClone(await resolveAccess());
     const now = new Date(clock());
     const binding = requireBrokerageReadAccess(access, selected, now.getTime());
-    if (identity && !isDeepStrictEqual(binding, identity)) throw new TypeError('brokerage-observation-binding-changed');
-    identity = binding;
-    return { grant: access.grant, connection: access.connection, now: now.toISOString() };
-  };
+    if (original && !isDeepStrictEqual(original, access)) throw new TypeError('brokerage-observation-binding-changed');
+    original ??= structuredClone(access);
+    return { binding, grant: access.grant, connection: access.connection, now: now.toISOString() };
+  }
+
+  let access = await current();
+  const { binding } = access;
+  const adapter = createAdapter(binding.venue);
+  if (selected.some(key => typeof adapter?.[reads[key].method] !== 'function')) {
+    throw new TypeError('brokerage-observation-reader-required');
+  }
   const receipts = {};
   const sources = {};
   for (const key of selected) {
-    const { method } = reads[key];
-    const input = await current();
-    const receipt = await adapter[method]({ ...input,
-      accountReference: identity.accountReference ?? receipts.account?.accountReference });
-    sources[key] = accountSource(key, receipt, identity);
+    const { grant, connection, now } = access;
+    const receipt = await adapter[reads[key].method]({ grant, connection, now,
+      accountReference: binding.accountReference ?? receipts.account?.accountReference });
+    sources[key] = accountSource(key, receipt, binding);
     receipts[key] = receipt;
+    access = await current();
   }
-  // Discard pending responses if the account was disconnected, changed or revoked.
-  const { now } = await current();
   const observation = Object.freeze({
-    type: 'BrokerageAccountObservation', version: 1, venue: identity.venue,
-    observedAt: now, scopesUsed, sources: Object.freeze(sources), atomicSnapshot: false, orderEffect: false,
+    type: 'BrokerageAccountObservation', version: 1, venue: binding.venue,
+    observedAt: access.now, scopesUsed, sources: Object.freeze(sources), atomicSnapshot: false, orderEffect: false,
   });
-  return Object.freeze({ observation, receipts: Object.freeze(receipts) });
+  const result = Object.freeze({ observation, receipts: Object.freeze(receipts) });
+  if (!record) return result;
+  const recorded = await record(result, Object.freeze(binding));
+  await current();
+  return recorded;
 }
