@@ -4,6 +4,9 @@
   "type": "module",
   "exports": {
     ".": "./src/engine.mjs",
+    "./experiment": "./src/experiment.mjs",
+    "./research": "./src/research.mjs",
+    "./orders": "./src/order-book.mjs",
     "./account-authority": "./src/account-authority.mjs",
     "./principal-contract": "./src/principal-contract.mjs",
     "./account-observation": "./src/account-observation.mjs"
