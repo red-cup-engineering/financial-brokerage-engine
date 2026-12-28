@@ -43,19 +43,17 @@ export function attestOutcome(input) {
   'replay-evidence-incomplete');
   const inputDigests = Array.from(inputs, item => {
     assert(isRecord(item), 'replay-evidence-incomplete');
-    if (item.id == null) return identify(snapshot(item));
-    assert(isText(item.id), 'replay-evidence-incomplete');
-    return item.id;
-  }).sort();
+    return identify(snapshot(item));
+  });
   for (const item of externalEvidence) {
     assert(isRecord(item) && isText(item.uri) && isText(item.digest),
       'replay-evidence-incomplete');
   }
   return identified({
-    type: 'BrokerageOutcomeAttestation', version: 1,
-    witnessActor, originatingActor, inputDigests, outputDigest: output.id,
+    type: 'BrokerageOutcomeAttestation', version: 2,
+    witnessActor, originatingActor, inputDigests, outputDigest: identify(snapshot(output)),
     externalEvidence, observedAt,
-    disposition: 'replayable-evidence-recorded', correctnessClaim: 'not-unbound',
+    disposition: 'content-identified', externalEvidenceVerified: false,
   });
 }
 
