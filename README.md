@@ -228,3 +228,10 @@ A read spanning several responses cannot certify an atomic account close.
 
 Use `npm run test:account-observation` with the package dependencies installed.
 The fixtures use local read functions and no brokerage connection.
+
+The brokerage engine imports the operation and receipt contract from
+`@red-cup-engineering/venue-algebra/account`. Each venue supplies its own
+reader. A receipt must identify the selected product and exactly one
+connection or grant. The caller retains the source ID and timestamp supplied
+by the adapter. The engine rejects missing evidence and rechecks authority
+after the last read.

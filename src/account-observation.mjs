@@ -1,11 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
 import { requireBrokerageAccountAuthority } from './account-authority.mjs';
 
-const reads = Object.freeze({
-  account: ['account:read', 'readAccount'],
-  positions: ['positions:read', 'listPositions'],
-  orders: ['orders:read', 'listOpenOrders'],
-});
+import { accountSource, reads, scopesFor } from '@red-cup-engineering/venue-algebra/account';
+import { requireVenueGrant } from '@red-cup-engineering/venue-algebra/authority';
 
 const named = value => typeof value === 'string' && value.trim().length > 0;
 function expiry(value) {
@@ -17,14 +14,6 @@ function requireScopes(scopes, requested) {
   if (!Array.isArray(scopes) || requested.some(scope => !scopes.includes(scope))) {
     throw new TypeError('brokerage-observation-scope-refused');
   }
-}
-
-function scopesFor(resources) {
-  if (!Array.isArray(resources) || !resources.length || new Set(resources).size !== resources.length
-      || [...resources].some(key => typeof key !== 'string' || !Object.hasOwn(reads, key))) {
-    throw new TypeError('invalid-brokerage-observation-resources');
-  }
-  return Object.freeze(resources.map(key => reads[key][0]));
 }
 
 // A provider resolves these records from its own current custody, never from tool arguments.
@@ -43,12 +32,12 @@ export function requireBrokerageReadAccess({ contract, grant, connection }, reso
   }
   const account = requireBrokerageAccountAuthority(contract, grant);
   if (!named(grant.id) || !named(grant.credentialReference) || contract.revoked === true
-      || expiry(contract.validUntil) <= at || expiry(grant.validUntil) <= at
+      || expiry(contract.validUntil) <= at
       || expiry(grant.validUntil) > expiry(contract.validUntil)) {
     throw new TypeError('current-brokerage-read-authority-required');
   }
   requireScopes(contract.scopes, scopes);
-  requireScopes(grant.scopes, scopes);
+  requireVenueGrant(grant, contract.venue, scopes, at);
   return { ...account, contract: contract.id, grant: grant.id, credential: grant.credentialReference };
 }
 
@@ -60,7 +49,7 @@ export async function observeBrokerageAccount({ resolveAccess, adapter, resource
   const selected = [...resources];
   // Refuse an incomplete reader before it can fetch any private data.
   if (typeof resolveAccess !== 'function' || typeof clock !== 'function'
-      || selected.some(key => typeof adapter?.[reads[key][1]] !== 'function')) {
+      || selected.some(key => typeof adapter?.[reads[key].method] !== 'function')) {
     throw new TypeError('brokerage-observation-reader-required');
   }
 
@@ -76,32 +65,11 @@ export async function observeBrokerageAccount({ resolveAccess, adapter, resource
   const receipts = {};
   const sources = {};
   for (const key of selected) {
-    const [scope, method] = reads[key];
+    const { method } = reads[key];
     const input = await current();
     const receipt = await adapter[method]({ ...input,
       accountReference: identity.accountReference ?? receipts.account?.accountReference });
-    if (!Number.isInteger(receipt?.status) || receipt.status < 200 || receipt.status >= 300
-        || receipt.method !== 'GET' || receipt.scope !== scope || receipt.payload == null
-        || (receipt.product !== undefined && receipt.product !== identity.venue)
-        || (input.grant && (receipt.grant !== identity.grant || receipt.product === undefined))
-        || (input.connection && receipt.grant !== undefined && receipt.grant !== identity.connection)) {
-      throw new TypeError('brokerage-observation-receipt-refused');
-    }
-    if (key !== 'account' && !Array.isArray(receipt.payload)) throw new TypeError('brokerage-observation-list-required');
-    if (key === 'account' && (typeof receipt.payload !== 'object' || Array.isArray(receipt.payload))) {
-      throw new TypeError('brokerage-observation-account-required');
-    }
-    const reference = receipt.sourceSha256 ?? receipt.id;
-    if (!named(reference)) throw new TypeError('brokerage-observation-source-required');
-    const observedAt = receipt.receivedAt ?? receipt.observedAt ?? input.now;
-    if (!named(observedAt) || !Number.isFinite(Date.parse(observedAt))) {
-      throw new TypeError('invalid-brokerage-observation-source-time');
-    }
-    sources[key] = Object.freeze({
-      reference, observedAt,
-      ...(key === 'account' ? {} : { count: receipt.payload.length }),
-      ...(receipt.cursor === undefined ? {} : { more: Boolean(receipt.cursor) }),
-    });
+    sources[key] = accountSource(key, receipt, identity);
     receipts[key] = receipt;
   }
   // Discard pending responses if the account was disconnected, changed or revoked.

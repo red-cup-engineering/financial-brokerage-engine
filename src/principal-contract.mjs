@@ -1,3 +1,4 @@
+import { rejectCredentials } from '@red-cup-engineering/venue-algebra/record';
 import { semanticIdOf } from "@red-cup-engineering/computer-code-engine/semiotic-expression-notation/semantic-content-identity";
 import { deepFreeze } from "@red-cup-engineering/signcell/values";
 
@@ -17,9 +18,6 @@ function scopeList(scopes) {
   }
   return [...new Set(scopes)].sort();
 }
-const CREDENTIAL_KEYS = /^(api[-_]?key|api[-_]?secret|secret|token|access[-_]?token|refresh[-_]?token|private[-_]?key(?:[-_]?pem)?|authorization|api[-_]?key[-_]?id|mnemonic|password)$/iu;
-export function refuseCredentials(value, seen = new Set()) { if (!value || typeof value !== "object" || seen.has(value)) return; seen.add(value); for (const [key, member] of Object.entries(value)) { if (CREDENTIAL_KEYS.test(key)) throw new TypeError("credential-bearing-principal-contract-refused"); refuseCredentials(member, seen); } }
-
 export const NORMAL_MARKET_PRICES = Object.freeze({
   "issuer-evidence-packet": "0.25 USDC",
   "aggressive-alpha-research-packet": "1.00 USDC",
@@ -31,7 +29,7 @@ export const NORMAL_MARKET_PRICES = Object.freeze({
 });
 
 export function formPrincipalOnboardingOffer(input) {
-  refuseCredentials(input);
+  rejectCredentials(input);
   const expectedCapitalAmount = positive(input?.expectedCapital?.amount, "expected-capital");
   const maximumLossFraction = positive(input?.riskPolicy?.maximumLossFraction, "maximum-loss-fraction");
   const maximumOrderFraction = positive(input?.riskPolicy?.maximumOrderFraction, "maximum-order-fraction");
@@ -70,7 +68,7 @@ export function acceptPrincipalOnboardingOffer({ offer, accountReference, observ
 }
 
 export function formPrincipalBrokerageContract(input) {
-  refuseCredentials(input);
+  rejectCredentials(input);
   const capital = amount(input?.capital?.amount, "capital-amount");
   if (capital <= 0) throw new TypeError("capital-must-be-positive");
   const maximumLoss = amount(input?.risk?.maximumLossAmount, "maximum-loss");
@@ -96,7 +94,7 @@ export function formPrincipalBrokerageContract(input) {
 }
 
 export function grantBrokerageAuthority({ contract, adapter, credentialReference, scopes, validUntil }) {
-  refuseCredentials({ contract, adapter, credentialReference, scopes, validUntil });
+  rejectCredentials({ contract, adapter, credentialReference, scopes, validUntil });
   if (contract?.type !== "PrincipalBrokerageServiceContract" || contract.revocable !== true) throw new TypeError("principal-contract-required");
   const granted = scopeList(scopes);
   if (granted.length === 0 || granted.some((scope) => !contract.scopes.includes(scope))) throw new TypeError("authority-scope-widening-refused");

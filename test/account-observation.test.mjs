@@ -47,7 +47,7 @@ test('revocation while the final receipt is pending discards the observation', a
   const adapter = { readAccount() {
     revoked = true;
     return { method: 'GET', scope: 'account:read', product: grant.venue, grant: grant.id,
-      id: 'receipt', status: 200, payload: {} };
+      id: 'receipt', observedAt: clock(), status: 200, payload: {} };
   } };
   await assert.rejects(read(() => ({ contract, grant: { ...grant, revoked } }), adapter, ['account']),
     /brokerage-authority/);
@@ -64,11 +64,11 @@ test('an incomplete reader refuses the whole request before touching an account'
 test('a read connection refuses cross-venue or malformed evidence before reading positions', async () => {
   const connection = { type: 'AccountReadConnection', principal: 'person', venue: 'example',
     reference: 'connection', expiresAt: null, revoked: false, scopes };
-  for (const change of [{ product: 'different' }, { receivedAt: 'unknown' }, { method: 'POST' }]) {
+  for (const change of [{ product: 'different' }, { observedAt: 'unknown' }, { observedAt: undefined }, { connection: undefined }, { grant: 'other' }, { method: 'POST' }]) {
     let calls = 0;
     const reader = {
       readAccount: () => ({ status: 200, method: 'GET', scope: 'account:read', product: 'example',
-        id: 'source', receivedAt: clock(), payload: {}, ...change }),
+        id: 'source', connection: connection.reference, observedAt: clock(), payload: {}, ...change }),
       listPositions() { calls++; },
     };
     await assert.rejects(read(() => ({ connection }), reader), /receipt-refused|source-time/);
