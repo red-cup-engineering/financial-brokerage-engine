@@ -203,3 +203,28 @@ CSESS means `/home/emsenn/bare-cedar-fog/services/engineering-services-section/s
 | services/alpaca-esther-paper-trading-loop/test/pipeline.test.mjs:56 | Update recorder import/call and environment root key; reassess fixtures against this contract. |
 
 No external operations setter was found to hand off. Tests are migration locations, not evidence that the inherited behavior is correct. Consumer dependency manifests and any additional importers found by that session must use the new package; do not advance ancestors or deploy from this founding session.
+
+## Principal contracts and account observations
+
+The package root records market events and independent evidence. Two subpaths
+are shared by the financial applications.
+
+- `./principal-contract` owns offers, acceptance, capital and risk bounds,
+  contracts, scoped grants and revocations. The original identity domain is
+  retained so an existing record keeps its identifier. Import these
+  operations directly from the engine.
+- `./account-observation` provides `observeBrokerageAccount`. The host resolves
+  current authority from private storage. It supplies either a matched contract
+  and grant or a read-only connection established by an authenticated service.
+  A connection has no capital claim, trading rights or implied venue member ID.
+
+The caller selects account, positions and/or orders. The engine checks all
+requested scopes before the first read, rechecks the binding before each
+additional read and checks again after the last response. A failed check
+discards the result. The adapter supplies GET receipts with source identities.
+The returned observation names the sources, time, scopes and available row
+counts. The caller keeps private payloads and decides which fields to display.
+A read spanning several responses cannot certify an atomic account close.
+
+Use `npm run test:account-observation` with the package dependencies installed.
+The fixtures use local read functions and no brokerage connection.
