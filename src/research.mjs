@@ -101,7 +101,7 @@ export async function researchTick({ file, scope, adapter, secret, clock = Date.
       state = advance(before.state, spec, frame, at);
     }
     const record = JSON.stringify({ stream, seq: before.seq + 1, previous: before.id,
-      startedAt, at, pages, frame, failure, after: digest(state) });
+      startedAt, at, pages, frame, failure, decision: state.decision, after: digest(state) });
     const id = sha(record);
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -128,9 +128,9 @@ export function researchReport({ file, scope, adapter: { spec } }) {
     const { state, seq, id } = head(db, stream, spec);
     const recent = db.prepare('SELECT record FROM events WHERE stream=? ORDER BY seq DESC LIMIT 8').all(stream);
     const ticks = recent.map(row => {
-      const { at, frame, pages, failure } = JSON.parse(row.record);
+      const { at, frame, pages, failure, decision } = JSON.parse(row.record);
       return { at, sources: pages.length, symbol: frame.quote?.symbol ?? frame.result?.symbol,
-        bid: frame.quote?.bid, ask: frame.quote?.ask, reason: frame.skip ?? failure ?? null };
+        bid: frame.quote?.bid, ask: frame.quote?.ask, reason: decision ?? frame.skip ?? failure ?? null };
     });
     return { ...summary(state, spec), seq, id, ticks };
   } finally { db.close(); }
@@ -163,10 +163,23 @@ export async function verifyResearch({ file, scope, adapter, environment }) {
         check(!responses.length && digest(frame) === digest(event.frame), 'replayed-frame-mismatch');
       }
       state = advance(state, spec, event.frame, event.at);
-      check(digest(state) === event.after, 'replayed-decision-mismatch');
+      check(digest(state) === event.after && (event.decision == null || event.decision === state.decision), 'replayed-decision-mismatch');
       previous = row.id;
     }
     check(head(db, stream, spec).id === previous, 'research-head-mismatch');
     return { seq, id: previous, ...summary(state, spec) };
+  } finally { db.close(); }
+}
+
+// The sandbox worker accepts only a freshly recorded proposal from the
+// current experiment. No order inputs are taken from the dashboard or chat.
+export function sandboxTicket({ file, scope, adapter: { spec }, clock }) {
+  const db = open(file);
+  try {
+    const { state } = head(db, streamId(scope, spec), spec);
+    const ticket = state.pending;
+    if (!ticket?.trade || ticket.entry || ticket.at !== state.at || state.gaps || state.book.halted ||
+        state.rows.length < protocol.training || clock() - state.at > protocol.maxQuoteAge) return null;
+    return ticket;
   } finally { db.close(); }
 }

@@ -6,6 +6,7 @@
     ".": "./src/engine.mjs",
     "./experiment": "./src/experiment.mjs",
     "./research": "./src/research.mjs",
+    "./sandbox": "./src/sandbox-execution.mjs",
     "./orders": "./src/order-book.mjs",
     "./account-authority": "./src/account-authority.mjs",
     "./principal-contract": "./src/principal-contract.mjs",

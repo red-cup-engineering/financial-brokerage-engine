@@ -113,3 +113,46 @@ test('invalid clocks and stale quotes cannot reserve a position', () => {
   assert.equal(expired.gaps, 1);
   assert.equal(expired.pending, null);
 });
+
+import { runSandbox, sandboxReport } from '../src/sandbox-execution.mjs';
+test('lost POST response survives restart, repeated lookups cannot duplicate entry, exit realizes actual cash', async t => {
+  let now = 200, posts = 0, ack = null;
+  const ticket = { id: 'trial', symbol: 'AMD', trade: true, at: now, exitAt: 500,
+    coefficients: [1], limit: 100 * unit, fee: 0, edge: 0.01 };
+  const args = { file: fixture(t).file, scope: 'tenant', venue: 'alpaca', environment: 'paper', ticket,
+    clock: () => now, current: async () => {}, port: {
+      environment: 'paper',
+      preflight: async (_, side) => ({ price: (side === 'buy' ? 100 : 105) * unit, at: now, cash: 200 * unit }),
+      submit: async order => {
+        posts++;
+        if (posts === 1) throw new Error('response lost');
+        ack = { side: 'sell', price: 105 * unit, client: order.request };
+      },
+      lookup: async order => ack && ({ quantity: 1, status: 'filled', fee: 0, symbol: 'AMD', client: order.request, ...ack }),
+    } };
+  await assert.rejects(runSandbox({ ...args, environment: 'live' }), /sandbox-only/);
+  assert.equal((await runSandbox(args)).status, 'entry-unknown');
+  assert.equal((await runSandbox(args)).status, 'entry-unknown');
+  assert.equal(posts, 1);
+  ack = { side: 'buy', price: 99 * unit };
+  assert.equal((await runSandbox(args)).status, 'held');
+  now = 501;
+  assert.equal((await runSandbox(args)).status, 'closed');
+  assert.equal((await runSandbox(args)).count, 1);
+  assert.equal(posts, 2);
+  assert.equal(sandboxReport(args).realized, 6);
+});
+test('demo authorization can be revoked at the dispatch boundary and never permits production', async t => {
+  let valid = true, writes = 0;
+  const args = { file: fixture(t).file, scope: 'test', venue: 'kalshi', environment: 'demo',
+    clock: () => 100, current: async () => { if (!valid) throw Error('revoked'); },
+    ticket: { id: 'test', symbol: 'event', trade: true, coefficients: [1], limit: 500000, fee: 20000, edge: 0.1, at: 99, exitAt: 200 },
+    port: { environment: 'demo', preflight: async () => {
+      valid = false;
+      return { cash: unit, at: 100, price: 500000 };
+    }, submit: async () => { writes++; } } };
+  await assert.rejects(runSandbox({ ...args, environment: 'production' }), /sandbox-only/);
+  await assert.rejects(runSandbox(args), /revoked/);
+  assert.equal(writes, 0);
+  assert.equal(sandboxReport(args).count, 0);
+});
