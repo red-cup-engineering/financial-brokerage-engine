@@ -114,12 +114,13 @@ test('invalid clocks and stale quotes cannot reserve a position', () => {
   assert.equal(expired.pending, null);
 });
 
+const testCodec = { seal: text => text, open: body => body };
 import { runSandbox, sandboxReport } from '../src/sandbox-execution.mjs';
 test('lost POST response survives restart, repeated lookups cannot duplicate entry, exit realizes actual cash', async t => {
   let now = 200, posts = 0, ack = null;
   const ticket = { id: 'trial', symbol: 'AMD', trade: true, at: now, exitAt: 500,
     coefficients: [1], limit: 100 * unit, fee: 0, edge: 0.01 };
-  const args = { file: fixture(t).file, scope: 'tenant', venue: 'alpaca', environment: 'paper', ticket,
+  const args = { codec: testCodec, file: fixture(t).file, scope: 'tenant', venue: 'alpaca', environment: 'paper', ticket,
     clock: () => now, current: async () => {}, port: {
       environment: 'paper',
       preflight: async (_, side) => ({ price: (side === 'buy' ? 100 : 105) * unit, at: now, cash: 200 * unit }),
@@ -141,10 +142,28 @@ test('lost POST response survives restart, repeated lookups cannot duplicate ent
   assert.equal((await runSandbox(args)).count, 1);
   assert.equal(posts, 2);
   assert.equal(sandboxReport(args).realized, 6);
+  assert.equal(sandboxReport(args).reconciliation, 'Awaiting broker balance');
+  const statement = { at: now, flat: true, cash: 206 * unit };
+  const next = { ...args, statement, ticket: { ...ticket, id: 'next', at: now, exitAt: 900 } };
+  assert.equal((await runSandbox(next)).reconciliation, 'Awaiting broker balance');
+  statement.at = ++now;
+  statement.partial = true;
+  assert.equal((await runSandbox(next)).reconciliation, 'Awaiting broker balance');
+  statement.partial = false;
+  statement.cash--;
+  assert.equal((await runSandbox(next)).halted, 'statement-mismatch');
+  statement.cash++;
+  assert.equal((await runSandbox(next)).halted, 'statement-mismatch');
+  assert.equal(posts, 2);
+  const db = new DatabaseSync(args.file);
+  try { db.exec('DELETE FROM sandbox_log WHERE seq=(SELECT MAX(seq) FROM sandbox_log)'); }
+  finally { db.close(); }
+  await assert.rejects(runSandbox(next), /order-journal-mismatch/);
+  assert.equal(posts, 2);
 });
 test('demo authorization can be revoked at the dispatch boundary and never permits production', async t => {
   let valid = true, writes = 0;
-  const args = { file: fixture(t).file, scope: 'test', venue: 'kalshi', environment: 'demo',
+  const args = { codec: testCodec, file: fixture(t).file, scope: 'test', venue: 'kalshi', environment: 'demo',
     clock: () => 100, current: async () => { if (!valid) throw Error('revoked'); },
     ticket: { id: 'test', symbol: 'event', trade: true, coefficients: [1], limit: 500000, fee: 20000, edge: 0.1, at: 99, exitAt: 200 },
     port: { environment: 'demo', preflight: async () => {
