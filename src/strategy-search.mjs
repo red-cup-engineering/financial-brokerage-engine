@@ -4,7 +4,7 @@ import { digest, fit, unit } from './experiment.mjs';
 // Grammar over adapter-supplied, decision-time facts. The same expression
 // is evaluated by the discovery screen and the frozen forward rule.
 const features = {
-  contracts: ['queue imbalance','relative spread','price move','quoted midpoint'],
+  contracts: ['queue imbalance','relative spread','price move','contract midpoint'],
   stocks: ['queue imbalance','relative spread','price move','margin forecast'],
   crypto: ['queue imbalance','relative spread','price move'],
   margins: ['sales growth','operating margin','year-over-year change'],

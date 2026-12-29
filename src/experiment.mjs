@@ -251,7 +251,7 @@ export function advance(previous, spec, frame, at) {
     && state.book.pnl > -protocol.lossLimit && quote.ask + quote.fee <= protocol.orderLimit;
   const id = digest([state.experiment, group, quote.symbol, at]);
   const ticketData = { id, phase:state.phase, uncertainty:state.uncertainty ?? null,
-    capacity:Math.floor(quote.askSize), security:frame.security ?? null, symbol: quote.symbol, group, at, exitAt, prediction, prior, x, edge, coefficients,
+    quoteTime:quote.time,capacity:Math.floor(quote.askSize), security:frame.security ?? null, symbol: quote.symbol, group, at, exitAt, prediction, prior, x, edge, coefficients,
     trade, limit: quote.ask, fee: quote.fee, rule: frame.rule ?? null };
   if (trade) post(state, { type: 'reserve', id, account: protocol.account, authority: protocol.version,
     quoteAt: quote.time, symbol: quote.symbol, quantity: 1, side: 'buy', limit: quote.ask, fee: quote.fee });

@@ -212,3 +212,17 @@ for (const [venue,environment,horizon] of [['kalshi','demo','contracts'],['alpac
       assert.equal(decidePortfolio({ ...data,...change }).target,null);
   });
 }
+
+import { classify,withEvidence } from '../src/evidence.mjs';
+test('inference has a fixed budget, requires an exact citation and replays without inference',async () => {
+  const documents = ['The April results were amended today.'];
+  const invoke = excerpt => classify(documents,{ model:'local-v1',send:async (url,{body}) => {
+    assert.equal(new URL(url).hostname,'127.0.0.1');
+    assert.equal(JSON.parse(body).options.num_predict,128);
+    return Response.json({ done:true,response:JSON.stringify({ document:0,revised:true,excerpt }) });
+  } });
+  assert.equal((await invoke('Invented evidence')).abstained,true);
+  const result = await invoke('results were amended');
+  assert.deepEqual(withEvidence({ documents,x:[1,0] },result).x,[1,1]);
+  assert.throws(() => withEvidence({ documents:['Other'],x:[1,0] },result),/source-changed/);
+});

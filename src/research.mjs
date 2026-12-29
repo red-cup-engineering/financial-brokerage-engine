@@ -1,3 +1,4 @@
+import { classify, withEvidence } from './evidence.mjs';
 import { validatedForecast } from './campaign.mjs';
 import { journal, saveBlob, readBlob } from './journal.mjs';
 import { createHash } from 'node:crypto';
@@ -32,7 +33,7 @@ async function capture(response, remaining) {
 }
 
 export async function researchTick({ file, scope, adapter, secret, universe, clock = Date.now, current = async () => {},
-  fetchImpl = fetch, cadence = 300000 }) {
+  fetchImpl = fetch, cadence = 300000, inferenceModel }) {
   const { spec } = adapter;
   await current();
   const stream = streamId(scope,spec), log = journal(file,'research-event',stream);
@@ -75,7 +76,7 @@ export async function researchTick({ file, scope, adapter, secret, universe, clo
   try {
     frame = await adapter.collect({ read, startedAt, universe, pending: structuredClone(before.state.pending),
       lastGroup: before.state.lastGroup, environment: secret?.environment });
-    frame = JSON.parse(JSON.stringify(frame));
+    frame = withEvidence(JSON.parse(JSON.stringify(frame)),await classify(frame.documents,{ model:inferenceModel }));
   } catch {
     failure = 'source';
     frame = { skip: 'Collection failed' };
@@ -135,7 +136,7 @@ export async function verifyResearch({ file, scope, adapter, environment }) {
           check(p?.url === new URL(url).href, 'request-mismatch');
           return { value: JSON.parse(p.bytes), receivedAt: p.receivedAt };
         } });
-      check(!responses.length && digest(frame) === digest(event.frame), 'replayed-frame-mismatch');
+      check(!responses.length && digest(withEvidence(frame,event.frame.annotation)) === digest(event.frame), 'replayed-frame-mismatch');
     }
     state = advance(state, spec, event.frame, event.at);
     check(row.state === event.after && readBlob(file,row.state).equals(Buffer.from(JSON.stringify(state))) && (event.decision == null || event.decision === state.decision), 'replayed-decision-mismatch');
@@ -154,5 +155,5 @@ export function studyForecast({ file, scope, adapter:{ spec }, clock }) {
       ticket.entry || ticket.at !== state.at || state.book.halted || clock() < ticket.at ||
       clock()-ticket.at >= protocol.maxQuoteAge) return null;
   return validatedForecast({ ...ticket, source:id, trial:state.experiment,
-    expires:ticket.at + protocol.maxQuoteAge, audience:scope, horizon:spec.kind });
+    expires:ticket.quoteTime + protocol.maxQuoteAge, audience:scope, horizon:spec.kind });
 }
