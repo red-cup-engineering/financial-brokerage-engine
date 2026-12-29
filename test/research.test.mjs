@@ -226,3 +226,20 @@ test('inference has a fixed budget, requires an exact citation and replays witho
   assert.deepEqual(withEvidence({ documents,x:[1,0] },result).x,[1,1]);
   assert.throws(() => withEvidence({ documents:['Other'],x:[1,0] },result),/source-changed/);
 });
+
+test('cumulative broker partials are posted once through restart and remainder cancellation', async t => {
+  const now = 100;
+  let status = 'pending', posts = 0;
+  const args = { codec:testCodec, file:fixture(t).file,scope:'paper',venue:'alpaca',environment:'paper',
+    clock:() => now,current:async () => {}, ticket:{ decision:'d', mandate:'m',quantity:10,id:'abc',symbol:'X',at:now,
+      exitAt:500,limit:unit,fee:0,edge:0.1 },port:{ environment:'paper',
+      preflight:async () => ({ at:now,price:unit,cash:20*unit }), submit:async () => { posts++; },
+      lookup:async row => ({ symbol:'X',side:'buy',client:row.request,quantity:4,gross:3900001,fee:0,status }) } };
+  assert.equal((await runSandbox(args)).quantity,4);
+  assert.equal((await runSandbox(args)).reserved,6);
+  status = 'cancelled';
+  const held = await runSandbox(args);
+  assert.equal(held.status,'held');
+  assert.equal(held.quantity,4);
+  assert.equal(posts,1);
+});

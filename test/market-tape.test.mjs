@@ -48,37 +48,39 @@ function panel(time, bid = 1000000) {
 }
 test('multi-instrument cohorts train only after close, enforce group and portfolio limits and retain unpriced holdings', () => {
   let state, now = 1;
-  for (let i = 0; i < 24; i++,now += 4000000) {
-    state = observe(state,panel(now),now);
-    assert.equal(state.weights,null);
+  const ctx = { stream:'stocks',seq:1 };
+  const tick = (at,quotes=panel(at)) => state = observe(state,
+    quotes.map((q,i) => ({ ...q,buySize:1+i })),at,true,ctx);
+  for (let i=0; i<9; i++,now+=4000000) {
+    tick(now);
     assert.equal(state.pending.rows.length,7);
-    state = observe(state,panel(now+300000),now+300000);
-    assert.equal(state.waves.length,i);
-    state = observe(state,panel(now+3600001,1200000),now+3600001);
+    tick(now+300000);
+    assert.equal(state.search.total,i);
+    tick(now+3600001,panel(now+3600001,1200000));
   }
-  state = observe(state,panel(now),now);
+  tick(now);
   assert.equal(portfolioReport(state).orders.length,5);
   assert.equal(portfolioReport(state).exposure,5.055);
   const quotes = panel(now+300000);
   quotes[0].ask += 1;
-  state = observe(state,quotes,now+300000);
+  tick(now+300000,quotes);
   assert.equal(portfolioReport(state).positions,4);
   const later = panel(now+3600001,1200000);
   later[1].rule = 'changed';
-  state = observe(state,later,now+3600001);
+  tick(now+3600001,later);
   assert.equal(portfolioReport(state).positions,1);
-  assert.match(state.reason,/Unpriced/);
-  state = observe(state,panel(now+4000000,1200000),now+4000000);
+  assert.match(state.reason,/Awaiting fresh exit/);
+  tick(now+4000000,panel(now+4000000,1200000));
   assert.equal(portfolioReport(state).positions,0);
   assert.equal(portfolioReport(state).pnl,0.752);
-  assert.equal(state.waves.at(-1).missing,1);
-  assert.equal(state.waves.at(-1).missed,1);
-  assert.throws(() => observe(state,panel(now),now),/clock/);
+  assert.equal(state.search.active.validation.at(-1).missing,0);
+  assert.equal(state.search.active.validation.at(-1).missed,1);
+  assert.throws(() => tick(now),/clock/);
 });
 
 test('migration preserves the pending control, waits for future prices and replaces an idle rule autonomously', () => {
   let state, now = 1000;
-  const sample = (at,research) => {
+  const sample = (at,research={ stream:'contracts',seq:1 }) => {
     const quotes = panel(at).map((q,i) => ({ ...q,buySize:1+i }));
     return observe(state,quotes,at,true,research);
   };
@@ -142,11 +144,11 @@ test('partial quotes can recover inside the deadline, and pre-registration contr
   const ctx = { stream:'crypto',seq:1 };
   const get = time => panel(time).map((q,i) => ({ ...q,buySize:i+1 }));
   for (let i=0;i<9;i++,now+=4000000) {
-    state = observe(state,get(now),now);
-    state = observe(state,get(now+300000),now+300000);
-    state = observe(state,get(now+3600001),now+3600001);
+    for (const offset of [0,300000,3600001]) state = observe(state,get(now+offset),now+offset,true,ctx);
   }
-  state = observe(state,get(now),now);
+  state = observe(state,get(now),now,true,ctx);
+  // A pending cohort from an older protocol can close but cannot validate.
+  state.pending.beforeTrial = true;
   const tick = (ms,n) => state = observe(state,get(now+ms).slice(0,n),now+ms,true,ctx);
   tick(300000,2);
   const id = state.search.active.id;

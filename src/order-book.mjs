@@ -83,8 +83,9 @@ export function transition(previous, event, policy) {
       // A surprising real fill is still a liability. Book it and latch the halt.
       if (!pending(order) || fee > order.feeLeft || (side === 'buy' ? price > order.limit : price < order.limit))
         book.halted = 'unexpected-fill';
-      const amount = price * quantity;
-      check(natural(amount), 'amount-overflow');
+      const amount = event.gross ?? price * quantity;
+      check(natural(amount) && (side === 'buy' ? Math.ceil(amount/quantity) : Math.floor(amount/quantity)) === price,
+        'amount-overflow');
       if (side === 'buy') {
         held.cost += amount + fee;
         held.quantity += quantity;

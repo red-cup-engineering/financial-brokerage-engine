@@ -4,6 +4,17 @@ The root module records outcome attestations and market events in a
 content-addressed journal. Its exports are `BROKERAGE_WITNESS_ACTOR`,
 `attestOutcome`, `createOutcomeRecorder` and `createMarketEventRecorder`.
 
+## Hosted portfolio and research
+
+The campaign module progresses frozen forecasts through validation, holdout,
+replication, shadow trading and ongoing monitoring. The mandate module
+turns eligible forecasts, a current account observation and explicit test
+authority into a target or a reason to hold. The sandbox executor records
+an intent before submission. It books differences between cumulative fill
+receipts and retains unresolved exposure across restarts. It permits only
+Alpaca paper and Kalshi demo. The host supplies clocks, credentials and
+sealing. See the [operating contract](https://github.com/red-cup-engineering/computer-systems-engineering-services-section/blob/main/FINANCIAL-ASSIST.md).
+
 ## Accounts
 
 - `./principal-contract` owns onboarding offers, acceptance, contracts, grants and revocations.

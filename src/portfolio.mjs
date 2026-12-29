@@ -1,5 +1,5 @@
 import { validatedForecast } from './campaign.mjs';
-import { digest, fit, protocol, unit } from './experiment.mjs';
+import { digest, protocol, unit } from './experiment.mjs';
 import { openBooks, transition, reservedCash } from './order-book.mjs';
 
 import { startSearch, importControls, register, closeGroup, estimate as predict, searchReport } from './strategy-search.mjs';
@@ -10,7 +10,7 @@ const valid = q => typeof q.symbol === 'string' && /^[A-Z0-9.-]{1,96}$/u.test(q.
   q.bid > 0 && q.fee >= 0 && q.buySize >= 1 && q.sellSize >= 1 &&
   Number.isFinite(q.buySize + q.sellSize) && Number.isFinite(q.signal);
 const mean = a => a.reduce((s,v) => s + v, 0) / a.length;
-export const model = Object.freeze({ version: 1, training: 24, validation: 24, holdout: 24,
+export const model = Object.freeze({ version: 3,
   horizon: 60 * minute, delay: 12 * minute, maxPositions: 5, maxAge: 90000,
   features: ['constant','size imbalance','spread','prior move','issuer or event signal'] });
 
@@ -26,6 +26,7 @@ function performance(waves) {
 // One cohort per clock interval. Quotes from one event never create several
 // independent positions. Realized cash, training labels and mark gaps differ.
 export function observe(prior, quotes, at, allowEntry = true, research) {
+  if (!research?.stream) throw Error('missing-research-stream');
   const state = prior ? structuredClone(prior) : { book: openBooks(10000 * unit), waves: [], training: [],
     weights: null, pending: null, last: {}, reason: 'Waiting for a complete book', gaps: 0 };
   if (!Number.isSafeInteger(at) || at < (state.at ?? 0)) throw Error('portfolio-clock');
@@ -45,7 +46,7 @@ export function observe(prior, quotes, at, allowEntry = true, research) {
   const decide = reason => { state.reason = reason; return state; };
   const pending = state.pending;
   if (state.search && state.search.stream !== research?.stream) throw Error('research-stream-mismatch');
-  if (research && state.search && !state.search.registryVersion) {
+  if (state.search && !state.search.registryVersion) {
     // Validation recorded against the old retrospective comparator cannot
     // qualify a strategy under the prospective mandate protocol.
     const previous = state.search;
@@ -54,7 +55,7 @@ export function observe(prior, quotes, at, allowEntry = true, research) {
       retiredTrial:previous.active?.id ?? null };
     if (pending) pending.beforeTrial = true;
   }
-  if (research && !state.search) {
+  if (!state.search) {
     state.search = startSearch(research.stream);
     importControls(state.search,state.waves,state.training);
     state.waves = [];
@@ -99,6 +100,15 @@ export function observe(prior, quotes, at, allowEntry = true, research) {
         if (!usable) {
           row.gap = true;
           if (!row.filled) row.done = true;
+          else if (research.version >= 4 && at - cutoff >= model.delay) {
+            // Charge a full loss to simulated capital without creating a
+            // tradable label. Never apply this convention to a broker fill.
+            emit({ type:'settlement', id:row.id+':quarantine', symbol:row.symbol,price:0 });
+            row.net = -row.entry;
+            row.stress = row.net;
+            row.done = true;
+            state.quarantine = { at,symbol:row.symbol,rule:row.rule,loss:row.entry };
+          }
           continue;
         }
         if (row.filled) {
@@ -122,53 +132,28 @@ export function observe(prior, quotes, at, allowEntry = true, research) {
     const eligible = rows.filter(r => r.fillable && r.control);
     const missing = pending.rows.length - rows.length;
     state.gaps += missing;
-    if (!search && !state.weights) {
-      for (const r of rows) state.training.push({ x: r.x, prior: 0, target: r.net / r.entry });
-    }
     const wave = { at, count: rows.length, missing, fills: filled.length,
       missed: pending.rows.filter(r => r.missed).length,
       net: filled.reduce((s,r) => s + r.net, 0), stress: filled.reduce((s,r) => s + r.stress, 0),
       uniform: eligible.reduce((sum,r) => sum + r.net,0),
       mse: rows.length ? mean(rows.map(r => ((r.estimate ?? 0)-r.net/r.entry)**2)) : null };
     state.pending = null;
-    if (search) {
-      wave.selectedGap = pending.rows.some(r => r.selected && r.gap);
-      if (pending.beforeTrial) {
-        search.total++;
-        search.labels += wave.count;
-        return decide('Closed the pre-registration control group');
-      }
-      const previous = search.active?.id;
-      closeGroup(search,wave,rows.filter(r => r.fillable).map(r => [r.x,r.net/r.entry]),research);
-      // All orders closed. Older movements are in immutable tape snapshots.
-      // Keep cumulative cash, fees and P&L across every hypothesis.
-      if (previous !== search.active?.id && !Object.keys(state.book.holdings).length && !reservedCash(state.book)) {
-        state.book.movements = {};
-        state.book.orders = {};
-      }
-      return decide(search.action);
+    wave.selectedGap = pending.rows.some(r => r.selected && r.gap);
+    if (pending.beforeTrial) {
+      search.total++;
+      search.labels += wave.count;
+      return decide('Closed the pre-registration control group');
     }
-    state.waves.push(wave);
-    return decide('Closed cohort and scored controls');
+    const previous = search.active?.id;
+    closeGroup(search,wave,rows.filter(r => r.fillable).map(r => [r.x,r.net/r.entry]),research);
+    if (previous !== search.active?.id && !Object.keys(state.book.holdings).length && !reservedCash(state.book)) {
+      state.book.movements = {};
+      state.book.orders = {};
+    }
+    return decide(search.action);
   }
-  if (search) {
-    if (state.book.halted || state.book.pnl <= -protocol.lossLimit) return decide('Virtual risk limit reached');
-    if (search.active && at <= search.active.at) return decide('Awaiting post-registration quotes');
-  } else {
-    // Tape version 1 only. Historical replay must regenerate its exact decisions.
-    const n = state.waves.length;
-    if (n >= model.training + model.validation + model.holdout) return decide('Complete · replication required');
-    if (n >= model.training + model.validation) {
-      const p = performance(state.waves.slice(model.training, model.training + model.validation));
-      if (p.stress <= 0 || p.net <= p.uniform || p.missing || !p.trades) return decide('Rejected after validation');
-    }
-    if (n >= model.training && !state.weights) {
-      if (state.training.length < 120 || state.waves.some(w => w.count < 3))
-        return decide('Insufficient training coverage');
-      state.weights = fit(state.training, model.features.length);
-      state.training = [];
-    }
-  }
+  if (state.book.halted || state.book.pnl <= -protocol.lossLimit) return decide('Virtual risk limit reached');
+  if (search.active && at <= search.active.at) return decide('Awaiting post-registration quotes');
   if (!allowEntry || fresh.size < 3) return decide('Waiting for eligible observations');
   const rows = [], groups = new Set(), marks = {};
   for (const q of fresh.values()) {
@@ -179,7 +164,7 @@ export function observe(prior, quotes, at, allowEntry = true, research) {
     const move = priorMark && at - priorMark.at < 2 * model.horizon && priorMark.rule === q.rule ? mid / priorMark.mid - 1 : 0;
     const x = [1, (q.buySize - q.sellSize) / (q.buySize + q.sellSize), (q.ask - q.bid) / mid,
       Math.max(-1,Math.min(1,move)), Math.max(-1,Math.min(1,q.signal))];
-    const estimate = search?.active ? predict(search.active.model,x) : state.weights?.reduce((sum,w,i) => sum + w * x[i], 0) ?? null;
+    const estimate = search?.active ? predict(search.active.model,x) : null;
     marks[q.symbol] = { at, mid, rule: q.rule };
     rows.push({ id: digest([q.symbol,q.rule,at]), symbol: q.symbol, rule: q.rule, group: q.group, sector: q.sector,
       x, estimate, limit: q.ask, fee: q.fee, time: q.time });
@@ -219,7 +204,7 @@ export function observe(prior, quotes, at, allowEntry = true, research) {
     }
   }
   state.pending = { at, exit: at + model.horizon, rows };
-  return decide(count ? 'Reserved virtual entries' : (state.weights || search?.active) ? 'No margin after stress' : 'Training on later quotes');
+  return decide(count ? 'Reserved virtual entries' : search.active ? 'No margin after stress' : 'Training on later quotes');
 }
 
 export function portfolioReport(state) {
@@ -229,8 +214,7 @@ export function portfolioReport(state) {
     observations: search?.labels ?? waves.reduce((n,w) => n + w.count, 0), gaps: state.gaps,
     exposure: reservedCash(book) / unit, positions: Object.keys(book.holdings).length,
     cash: book.cash / unit, pnl: book.pnl / unit, fees: book.fees / unit, weights: state.weights,
-    validation: search ? performance(search.active?.validation ?? []) :
-      performance(waves.slice(model.training, model.training + model.validation)),
-    forecasts:state.forecasts ?? [], research: search && searchReport(search),
+    validation: performance(search?.active?.validation ?? []),
+    quarantine:state.quarantine, forecasts:state.forecasts ?? [], research: search && searchReport(search),
     orders: pending?.rows.filter(r => r.selected).map(r => r.symbol) ?? [] };
 }

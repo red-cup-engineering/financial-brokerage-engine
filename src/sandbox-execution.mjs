@@ -71,7 +71,7 @@ function totals(orders) {
       finished.includes(last.status) ? 'Awaiting broker balance' : 'Outstanding',
     unresolved:Boolean(last && (!last.verified || last.book.halted)),
     request:last?.request ?? null, quantity:last?.book.holdings[last.symbol]?.quantity ?? 0, partial:last?.partial ?? null, decision:last?.decision ?? null,
-    reserved:last?.book.orders[last.request]?.remaining ?? 0,
+    reserved:last?.status.endsWith('unknown') ? last.book.orders[last.request]?.remaining ?? 0 : 0,
     reviewAt:last?.reviewAt ?? (last ? last.updated + 1800000 : null), nextLookup:last?.nextLookup ?? null,
     symbol: last?.symbol ?? null, status: last?.status ?? 'idle', updated: last?.updated ?? null };
 }
@@ -107,26 +107,38 @@ export async function runSandbox({ file, scope, venue, environment, clock, curre
       receipt.side === (selling ? 'sell' : 'buy'), 'mismatched-order');
     const expected = currentOrder.quantity ?? 1;
     guard(Number.isSafeInteger(receipt.quantity) && receipt.quantity >= 0 && receipt.quantity <= expected,'invalid-receipt-size');
+    // Order views are cumulative. Post only the increment, even if a
+    // receipt repeats a partial fill after a restart.
+    const prior = currentOrder.cumulative ?? { quantity:0,gross:0,fee:0 };
+    const gross = receipt.gross ?? (receipt.quantity ? receipt.price * receipt.quantity : 0);
+    const fee = receipt.fee ?? (receipt.quantity ? null : 0);
+    const delta = receipt.quantity-prior.quantity;
+    guard(['pending','cancelled','rejected','filled'].includes(receipt.status) && delta >= 0 &&
+      Number.isSafeInteger(gross) && Number.isSafeInteger(fee) && fee >= prior.fee &&
+      (receipt.status !== 'rejected' || !receipt.quantity) &&
+      (receipt.status !== 'filled' || receipt.quantity === expected),'invalid-cumulative-fill');
+    let book = currentOrder.book;
+    if (delta) {
+      const amount = gross-prior.gross;
+      guard(priceOk(amount),'invalid-cost');
+      book = transition(book,{ type:'fill', at:clock(), orderId:currentOrder.request,
+        id:currentOrder.request+':fill:'+receipt.quantity, quantity:delta,
+        price:selling ? Math.floor(amount/delta) : Math.ceil(amount/delta),
+        gross:amount,fee:fee-prior.fee });
+    } else guard(prior.gross === gross && prior.fee === fee,'changed-receipt');
     if (receipt.status === 'pending') {
-      if (receipt.quantity && receipt.quantity !== currentOrder.partial)
-        update({ partial:receipt.quantity, receipt });
+      if (delta) update({ partial:receipt.quantity, receipt, book,
+        cumulative:{ quantity:receipt.quantity,gross,fee } });
       return;
     }
-    const record = (type, fields = {}) => transition(currentOrder.book, { type, at: clock(),
-      id: currentOrder.request + ':result', orderId: currentOrder.request, ...fields });
-    if (!receipt.quantity && (receipt.status === 'cancelled' || receipt.status === 'rejected')) {
-      guard(receipt.quantity === 0, 'nonempty-cancellation');
-      update({ status: selling ? 'held' : receipt.status, receipt, book: record(receipt.status) });
+    if (receipt.quantity < expected) book = transition(book,{ type:receipt.status === 'rejected' ? 'rejected' : 'cancelled',
+      at:clock(),id:currentOrder.request+':remainder', orderId:currentOrder.request });
+    if (!receipt.quantity) {
+      update({ status:selling ? 'held' : receipt.status,receipt,book,cumulative:null });
       return;
     }
-    guard(['filled','cancelled'].includes(receipt.status) && receipt.quantity > 0 && priceOk(receipt.price)
-      && Number.isSafeInteger(receipt.fee) && receipt.fee >= 0 &&
-      (selling ? receipt.price >= currentOrder.limit : receipt.price <= currentOrder.limit), 'unexpected-fill');
-    let book = record('fill',{ price:receipt.price, fee:receipt.fee, quantity:receipt.quantity });
-    if (receipt.quantity < expected) book = transition(book,{ type:'cancelled', at:clock(),
-      id:currentOrder.request+':remainder', orderId:currentOrder.request });
     const quantity = selling ? expected-receipt.quantity : receipt.quantity;
-    update({ status:selling && !quantity ? 'closed' : 'held', quantity, partial:null, nextLookup:null,
+    update({ status:selling && !quantity ? 'closed' : 'held', quantity, partial:null, cumulative:null, nextLookup:null,
       [selling ? 'exit' : 'entry']:receipt, book });
   }
   async function submitOnce() {
@@ -154,9 +166,9 @@ export async function runSandbox({ file, scope, venue, environment, clock, curre
   }
   if (currentOrder && !finished.includes(currentOrder.status)) {
     if (currentOrder.status !== 'held') await resolveAttempt();
-    if (currentOrder.status === 'held' && clock() >= currentOrder.exitAt) {
+    if (currentOrder.status === 'held' && !currentOrder.book.halted && clock() >= currentOrder.exitAt) {
       await current();
-      if (venue === 'kalshi' && currentOrder.horizon !== 'contracts') {
+      if (venue === 'kalshi' && (currentOrder.horizon !== 'contracts' || await port.finalized(currentOrder))) {
         const result = await port.settlement(currentOrder);
         if (result != null) {
           guard(result === 0 || result === unit, 'invalid-settlement');
