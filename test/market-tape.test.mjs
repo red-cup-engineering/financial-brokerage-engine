@@ -74,3 +74,90 @@ test('multi-instrument cohorts train only after close, enforce group and portfol
   assert.equal(state.waves.at(-1).missed,1);
   assert.throws(() => observe(state,panel(now),now),/clock/);
 });
+
+test('migration preserves the pending control, waits for future prices and replaces an idle rule autonomously', () => {
+  let state, now = 1000;
+  const sample = (at,research) => {
+    const quotes = panel(at).map((q,i) => ({ ...q,buySize:1+i }));
+    return observe(state,quotes,at,true,research);
+  };
+  // Build nine old groups since one event per panel is duplicated.
+  for (let i=0;i<9;i++,now+=4000000) {
+    state = sample(now);
+    state = sample(now+300000);
+    if (i<8) state = sample(now+3600001);
+  }
+  const ctx = { stream:'contracts',seq:28,previous:'old' };
+  const marked = sample(now-399999,ctx);
+  assert.deepEqual(marked,sample(now-399999,ctx));
+  state = marked;
+  const first = state.search.active;
+  assert.ok(first);
+  assert.equal(state.search.total,9);
+  assert.equal(state.pending,null);
+  assert.equal(sample(first.at,ctx).pending,null);
+  assert.throws(() => sample(now,{...ctx,stream:'stocks'}),/mismatch/);
+  for (let i=0;i<24;i++,now+=4000000) {
+    state = sample(now,ctx);
+    state = sample(now+300000,ctx);
+    state = sample(now+3600001,ctx);
+    state = JSON.parse(JSON.stringify(state));
+  }
+  const report = portfolioReport(state);
+  assert.equal(report.research.active.parent,first.id);
+  assert.equal(report.research.history[0].verdict,'idle');
+  assert.equal(report.research.active.number,2);
+  assert.equal(report.cohorts,33);
+  assert.equal(report.pnl,0);
+  assert.deepEqual(report.orders,[]);
+});
+
+test('replayed market research survives restarts and duplicate timer invocations',async t => {
+  const dir = mkdtempSync(join(tmpdir(),'cycle-'));
+  t.after(() => rmSync(dir,{ force:true,recursive:true }));
+  let now = 1;
+  const url = 'https://public.example/quotes';
+  const adapter = { id:'quote-test', origins:['https://public.example'], refresh:1e10,
+    discover:async ({read}) => (await read(url)).data,
+    sample:async ({state,read,research}) => {
+      const { data,at } = await read(url);
+      return observe(state,data,at,true,{...research,stream:'stocks'});
+    }, report:({state}) => portfolioReport(state) };
+  const args = { file:join(dir,'test.db'),clock:() => now,adapter,
+    fetchImpl:async () => Response.json(panel(now).map((q,i) => ({ ...q,buySize:i+1 }))) };
+  let last;
+  for (let i=0;i<10;i++) for (const dt of [1,300001,3600002]) {
+    now = i*4000000+dt;
+    last = await runMarket(args);
+    assert.deepEqual(last.errors,[]);
+  }
+  assert.equal(last.research.active.validation.groups,1);
+  assert.deepEqual(await runMarket(args),last);
+  assert.equal((await verifyTape(args)).id,last.id);
+});
+
+test('partial quotes can recover inside the deadline, and pre-registration controls never enter validation', () => {
+  let state, now = 1000;
+  const ctx = { stream:'crypto',seq:1 };
+  const get = time => panel(time).map((q,i) => ({ ...q,buySize:i+1 }));
+  for (let i=0;i<9;i++,now+=4000000) {
+    state = observe(state,get(now),now);
+    state = observe(state,get(now+300000),now+300000);
+    state = observe(state,get(now+3600001),now+3600001);
+  }
+  state = observe(state,get(now),now);
+  const tick = (ms,n) => state = observe(state,get(now+ms).slice(0,n),now+ms,true,ctx);
+  tick(300000,2);
+  const id = state.search.active.id;
+  assert.equal(state.pending.entered,undefined);
+  tick(600000);
+  assert.ok(state.pending.entered);
+  tick(3900000,2);
+  assert.ok(state.pending);
+  tick(4200000);
+  assert.equal(state.pending,null);
+  assert.equal(state.gaps,0);
+  assert.equal(state.search.active.id,id);
+  assert.equal(state.search.active.validation.length,0);
+  assert.equal(state.search.total,10);
+});

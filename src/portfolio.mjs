@@ -1,6 +1,8 @@
 import { digest, fit, protocol, unit } from './experiment.mjs';
 import { openBooks, transition, reservedCash } from './order-book.mjs';
 
+import { startSearch, importControls, register, closeGroup, estimate as predict, searchReport } from './strategy-search.mjs';
+
 const minute = 60000;
 const valid = q => typeof q.symbol === 'string' && /^[A-Z0-9.-]{1,96}$/u.test(q.symbol) &&
   q.group && q.rule && [q.bid,q.ask,q.time,q.fee].every(Number.isSafeInteger) && q.ask > q.bid &&
@@ -22,7 +24,7 @@ function performance(waves) {
 
 // One cohort per clock interval. Quotes from one event never create several
 // independent positions. Realized cash, training labels and mark gaps differ.
-export function observe(prior, quotes, at, allowEntry = true) {
+export function observe(prior, quotes, at, allowEntry = true, research) {
   const state = prior ? structuredClone(prior) : { book: openBooks(10000 * unit), waves: [], training: [],
     weights: null, pending: null, last: {}, reason: 'Waiting for a complete book', gaps: 0 };
   if (!Number.isSafeInteger(at) || at < (state.at ?? 0)) throw Error('portfolio-clock');
@@ -40,6 +42,22 @@ export function observe(prior, quotes, at, allowEntry = true) {
   };
   const decide = reason => { state.reason = reason; return state; };
   const pending = state.pending;
+  if (state.search && state.search.stream !== research?.stream) throw Error('research-stream-mismatch');
+  if (research && !state.search) {
+    state.search = startSearch(research.stream);
+    importControls(state.search,state.waves,state.training);
+    state.waves = [];
+    state.training = [];
+    state.weights = null;
+    register(state.search,at,research);
+    if (state.search.active) {
+      if (!pending) return decide('Registered a frozen hypothesis');
+      // The pre-upgrade group was decided before registration. It cannot
+      // count toward validation, even if its exit price is still unknown.
+      pending.beforeTrial = true;
+    }
+  }
+  const search = state.search;
   if (pending) {
     const entry = !pending.entered;
     const cutoff = entry ? pending.at : pending.exit;
@@ -48,6 +66,9 @@ export function observe(prior, quotes, at, allowEntry = true) {
       if (row.done || (entry && row.entry)) continue;
       const q = fresh.get(row.symbol);
       const usable = q && q.rule === row.rule && q.time > cutoff;
+      // An absent or stale quote may recover on the next timer. A real
+      // adverse quote still cancels a limit on its first eligible check.
+      if (search && !usable && at - cutoff < model.delay) continue;
       if (entry) {
         const late = at - cutoff > model.delay;
         if (row.selected && (late || !usable || q.ask > row.limit || q.fee > row.fee)) {
@@ -80,6 +101,9 @@ export function observe(prior, quotes, at, allowEntry = true) {
         row.done = true;
       }
     }
+    if (search && entry && pending.rows.some(r => !r.done && !r.entry)) return decide('Awaiting fresh entry prices');
+    if (search && !entry && at - cutoff < model.delay && pending.rows.some(r => !r.done))
+      return decide('Awaiting fresh exit prices');
     if (entry) { pending.entered = true; return decide('Entry check complete'); }
     if (pending.rows.some(r => !r.done)) return decide('Unpriced holding · new entries blocked');
     const rows = pending.rows.filter(r => !r.gap);
@@ -87,38 +111,63 @@ export function observe(prior, quotes, at, allowEntry = true) {
     const eligible = rows.filter(r => r.fillable);
     const missing = pending.rows.length - rows.length;
     state.gaps += missing;
-    if (!state.weights) {
+    if (!search && !state.weights) {
       for (const r of rows) state.training.push({ x: r.x, prior: 0, target: r.net / r.entry });
     }
-    state.waves.push({ at, count: rows.length, missing, fills: filled.length,
+    const wave = { at, count: rows.length, missing, fills: filled.length,
       missed: pending.rows.filter(r => r.missed).length,
       net: filled.reduce((s,r) => s + r.net, 0), stress: filled.reduce((s,r) => s + r.stress, 0),
-      uniform: eligible.length ? mean(eligible.map(r => r.net)) * filled.length : 0 });
+      uniform: eligible.length ? mean(eligible.map(r => r.net)) * filled.length : 0 };
     state.pending = null;
+    if (search) {
+      wave.selectedGap = pending.rows.some(r => r.selected && r.gap);
+      if (pending.beforeTrial) {
+        search.total++;
+        search.labels += wave.count;
+        return decide('Closed the pre-registration control group');
+      }
+      const previous = search.active?.id;
+      closeGroup(search,wave,rows.map(r => [r.x,r.net/r.entry]),research);
+      // All orders closed. Older movements are in immutable tape snapshots.
+      // Keep cumulative cash, fees and P&L across every hypothesis.
+      if (previous !== search.active?.id && !Object.keys(state.book.holdings).length && !reservedCash(state.book)) {
+        state.book.movements = {};
+        state.book.orders = {};
+      }
+      return decide(search.action);
+    }
+    state.waves.push(wave);
     return decide('Closed cohort and scored controls');
   }
-  const n = state.waves.length;
-  if (n >= model.training + model.validation + model.holdout) return decide('Complete · replication required');
-  if (n >= model.training + model.validation) {
-    const p = performance(state.waves.slice(model.training, model.training + model.validation));
-    if (p.stress <= 0 || p.net <= p.uniform || p.missing || !p.trades) return decide('Rejected after validation');
-  }
-  if (n >= model.training && !state.weights) {
-    if (state.training.length < 120 || state.waves.some(w => w.count < 3))
-      return decide('Insufficient training coverage');
-    state.weights = fit(state.training, model.features.length);
-    state.training = [];
+  if (search) {
+    if (state.book.halted || state.book.pnl <= -protocol.lossLimit) return decide('Virtual risk limit reached');
+    if (search.active && at <= search.active.at) return decide('Awaiting post-registration quotes');
+  } else {
+    // Tape version 1 only. Historical replay must regenerate its exact decisions.
+    const n = state.waves.length;
+    if (n >= model.training + model.validation + model.holdout) return decide('Complete · replication required');
+    if (n >= model.training + model.validation) {
+      const p = performance(state.waves.slice(model.training, model.training + model.validation));
+      if (p.stress <= 0 || p.net <= p.uniform || p.missing || !p.trades) return decide('Rejected after validation');
+    }
+    if (n >= model.training && !state.weights) {
+      if (state.training.length < 120 || state.waves.some(w => w.count < 3))
+        return decide('Insufficient training coverage');
+      state.weights = fit(state.training, model.features.length);
+      state.training = [];
+    }
   }
   if (!allowEntry || fresh.size < 3) return decide('Waiting for eligible observations');
   const rows = [], groups = new Set(), marks = {};
   for (const q of fresh.values()) {
+    if (search?.active && q.time <= search.active.at) continue;
     if (groups.has(q.group)) continue;
     groups.add(q.group);
     const mid = (q.ask + q.bid) / 2, priorMark = state.last[q.symbol];
     const move = priorMark && at - priorMark.at < 2 * model.horizon && priorMark.rule === q.rule ? mid / priorMark.mid - 1 : 0;
     const x = [1, (q.buySize - q.sellSize) / (q.buySize + q.sellSize), (q.ask - q.bid) / mid,
       Math.max(-1,Math.min(1,move)), Math.max(-1,Math.min(1,q.signal))];
-    const estimate = state.weights?.reduce((sum,w,i) => sum + w * x[i], 0) ?? null;
+    const estimate = search?.active ? predict(search.active.model,x) : state.weights?.reduce((sum,w,i) => sum + w * x[i], 0) ?? null;
     marks[q.symbol] = { at, mid, rule: q.rule };
     rows.push({ id: digest([q.symbol,q.rule,at]), symbol: q.symbol, rule: q.rule, group: q.group, sector: q.sector,
       x, estimate, limit: q.ask, fee: q.fee, time: q.time });
@@ -130,7 +179,7 @@ export function observe(prior, quotes, at, allowEntry = true) {
   let count = 0;
   for (const r of rows) {
     const cost = r.limit + r.fee;
-    if (!state.weights || r.estimate <= r.x[2] + 2 * r.fee / r.limit ||
+    if (r.estimate === null || r.estimate <= r.x[2] + 2 * r.fee / r.limit ||
         cost + reservedCash(state.book) > protocol.exposureLimit || state.book.pnl <= -protocol.lossLimit ||
         count >= model.maxPositions || (sectors.get(r.sector) ?? 0) >= 2) continue;
     emit({ type: 'reserve', id: r.id, account: protocol.account, authority: protocol.version, quoteAt: r.time,
@@ -140,16 +189,18 @@ export function observe(prior, quotes, at, allowEntry = true) {
     r.selected = true;
   }
   state.pending = { at, exit: at + model.horizon, rows };
-  return decide(count ? 'Reserved virtual entries' : state.weights ? 'No margin after stress' : 'Training on later quotes');
+  return decide(count ? 'Reserved virtual entries' : (state.weights || search?.active) ? 'No margin after stress' : 'Training on later quotes');
 }
 
 export function portfolioReport(state) {
   if (!state) return null;
-  const { book, waves, pending } = state;
-  return { at: state.at, decision: state.reason, available: state.available, cohorts: waves.length,
-    observations: waves.reduce((n,w) => n + w.count, 0), gaps: state.gaps,
+  const { book, waves, pending, search } = state;
+  return { at: state.at, decision: state.reason, available: state.available, cohorts: search?.total ?? waves.length,
+    observations: search?.labels ?? waves.reduce((n,w) => n + w.count, 0), gaps: state.gaps,
     exposure: reservedCash(book) / unit, positions: Object.keys(book.holdings).length,
     cash: book.cash / unit, pnl: book.pnl / unit, fees: book.fees / unit, weights: state.weights,
-    validation: performance(waves.slice(model.training, model.training + model.validation)),
+    validation: search ? performance(search.active?.validation ?? []) :
+      performance(waves.slice(model.training, model.training + model.validation)),
+    research: search && searchReport(search),
     orders: pending?.rows.filter(r => r.selected).map(r => r.symbol) ?? [] };
 }

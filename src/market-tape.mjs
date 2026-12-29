@@ -37,7 +37,7 @@ function save(db, bytes) {
 function parse(row, venue) {
   check(hash(row.record) === row.id, 'corrupt-record');
   const r = JSON.parse(row.record);
-  check(r.seq === row.seq && r.venue === venue && r.version === 1, 'wrong-stream');
+  check(r.seq === row.seq && r.venue === venue && [1,2].includes(r.version), 'wrong-stream');
   return r;
 }
 function head(db, venue) {
@@ -45,8 +45,8 @@ function head(db, venue) {
   if (!row) return { seq: 0, id: null, time: 0 };
   return { ...parse(row, venue), id: row.id };
 }
-function inputs(db, prev, at, read) {
-  return { at, read, catalog: prev.catalog ? load(db, prev.catalog) : null,
+function inputs(db, prev, at, read, version = 2) {
+  return { at, read, research:version === 2 ? { seq:prev.seq+1, previous:prev.id } : undefined, catalog: prev.catalog ? load(db, prev.catalog) : null,
     state: prev.state ? load(db, prev.state) : null };
 }
 function resource(adapter, value) {
@@ -101,7 +101,8 @@ async function step(db, adapter, job, ctx) {
   const { clock, fetchImpl } = ctx, prev = head(db, adapter.id);
   const at = clock(), pages = [];
   check(at >= prev.time, 'clock-regressed');
-  if (job === 'discover' && prev.catalog && at - prev.discovery < adapter.refresh) return;
+  if (job === 'discover' && prev.catalog && at - prev.discovery < adapter.refresh &&
+      !adapter.needsDiscovery?.(load(db,prev.catalog))) return;
   if (job === 'sample' && prev.state && at - prev.sample < 240000) return;
   const request = capture(adapter, ctx, pages, clock, db, fetchImpl);
   async function read(value) {
@@ -128,7 +129,7 @@ async function step(db, adapter, job, ctx) {
     try {
       check(head(db, adapter.id).id === prev.id, 'competing-writer');
       const id = save(db, output);
-      const record = JSON.stringify({ version: 1, venue: adapter.id, job, seq: prev.seq + 1, previous: prev.id,
+      const record = JSON.stringify({ version: 2, venue: adapter.id, job, seq: prev.seq + 1, previous: prev.id,
         at, time, feeds, pages, discovery: job === 'discover' ? time : prev.discovery,
         sample: job === 'sample' ? time : prev.sample, catalog: job === 'discover' ? id : prev.catalog,
         state: job === 'sample' ? id : prev.state });
@@ -150,7 +151,7 @@ export async function verifyTape({ file, adapter }) {
   try {
     for (const row of db.prepare('SELECT * FROM tape ORDER BY seq').iterate()) {
       const r = parse(row, adapter.id);
-      check(r.previous === prev.id && r.seq === prev.seq + 1 && r.at >= prev.time && r.time >= r.at, 'chain-break');
+      check(r.version >= (prev.version ?? 1) && r.previous === prev.id && r.seq === prev.seq + 1 && r.at >= prev.time && r.time >= r.at, 'chain-break');
       let i = 0, last = r.at, bad = false;
       const read = async value => {
         const p = r.pages[i++];
@@ -163,7 +164,7 @@ export async function verifyTape({ file, adapter }) {
         try { return { data: load(db, p.id), at: p.at, id: p.id }; }
         catch (err) { bad = true; throw err; }
       };
-      const result = await adapter[r.job]({ ...inputs(db, prev, r.at, read), feeds: r.feeds });
+      const result = await adapter[r.job]({ ...inputs(db, prev, r.at, read, r.version), feeds: r.feeds });
       const scan = r.job === 'discover', output = scan ? r.catalog : r.state;
       check(!bad && i === r.pages.length && hash(encode(result)) === output &&
         (scan ? r.state === prev.state && r.discovery === r.time && r.sample === prev.sample :
