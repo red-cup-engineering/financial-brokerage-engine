@@ -108,6 +108,14 @@ export function advance(previous, spec, frame, at) {
     state.decision = reason;
     return state;
   }
+  if (ticket && (frame.abandon || at > ticket.exitAt + (binary ? 7 * 86400000 : protocol.maxFillDelay))) {
+    // Quarantine a missing outcome. Never invent proceeds or change a broker book.
+    if (ticket.trade && !ticket.entry) post(state,{ type:'cancelled', id:ticket.id+':cancel', orderId:ticket.id });
+    state.quarantine = { ticket:ticket.id ?? null, group:ticket.group, at, reason:frame.abandon ?? 'Outcome overdue' };
+    state.gaps++;
+    state.pending = null;
+    return decide('Missing outcome quarantined');
+  }
   if (ticket && !ticket.entry && at - ticket.at > protocol.maxFillDelay) {
     if (ticket.trade) post(state, { type: 'cancelled', id: ticket.id + ':cancel', orderId: ticket.id });
     state.pending = null;
@@ -188,7 +196,7 @@ export function advance(previous, spec, frame, at) {
   const trade = Boolean(coefficients) && edge > spec.minimumEdge && !state.gaps
     && state.book.pnl > -protocol.lossLimit && quote.ask + quote.fee <= protocol.orderLimit;
   const id = digest([state.experiment, group, quote.symbol, at]);
-  const ticketData = { id, symbol: quote.symbol, group, at, exitAt, prediction, prior, x, edge, coefficients,
+  const ticketData = { id, security:frame.security ?? null, symbol: quote.symbol, group, at, exitAt, prediction, prior, x, edge, coefficients,
     trade, limit: quote.ask, fee: quote.fee, rule: frame.rule ?? null };
   if (trade) post(state, { type: 'reserve', id, account: protocol.account, authority: protocol.version,
     quoteAt: quote.time, symbol: quote.symbol, quantity: 1, side: 'buy', limit: quote.ask, fee: quote.fee });

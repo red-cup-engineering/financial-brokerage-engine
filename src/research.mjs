@@ -65,7 +65,8 @@ export async function researchTick({ file, scope, adapter, secret, universe, clo
     check(receivedAt >= sentAt && sentAt >= startedAt && !signal.aborted, 'source-clock');
     budget -= bytes.length;
     const id = sha(bytes);
-    pages.push({ id, url: resource.href, sentAt, receivedAt });
+    pages.push({ id, url: resource.href, sentAt, receivedAt, version:2,
+      audience:adapter.public ? 'public' : 'owner', source:resource.origin });
     bodies.set(id, bytes);
     return { value: JSON.parse(bytes), receivedAt };
   }

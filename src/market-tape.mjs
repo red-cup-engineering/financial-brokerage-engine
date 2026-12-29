@@ -10,7 +10,7 @@ function load(tape,id) { return JSON.parse(readBlob(tape.root,id)); }
 function save(tape,bytes) { return saveBlob(tape.root,bytes); }
 function parse(tape,row,venue) {
   const r = load(tape,row.record);
-  check(r.seq === row.seq && r.venue === venue && [1,2].includes(r.version), 'wrong-stream');
+  check(r.seq === row.seq && r.venue === venue && [1,2,3].includes(r.version), 'wrong-stream');
   return r;
 }
 function head(tape,venue,pointer=tape.current()) {
@@ -18,8 +18,8 @@ function head(tape,venue,pointer=tape.current()) {
   if (!row) return { seq:0,id:null,time:0 };
   return { ...parse(tape,row,venue), id:row.record };
 }
-function inputs(tape, prev, at, read, version = 2) {
-  return { at, read, research:version === 2 ? { seq:prev.seq+1, previous:prev.id } : undefined, catalog: prev.catalog ? load(tape, prev.catalog) : null,
+function inputs(tape, prev, at, read, version = 3) {
+  return { at, read, research:version >= 2 ? { seq:prev.seq+1, previous:prev.id, version } : undefined, catalog: prev.catalog ? load(tape, prev.catalog) : null,
     state: prev.state ? load(tape, prev.state) : null };
 }
 function resource(adapter, value) {
@@ -99,7 +99,7 @@ async function step(tape, adapter, job, ctx) {
     check(time >= at && pages.every(p => p.sent >= at && p.at <= time), 'invalid-receipt-time');
     const output = encode(result);
     const id = save(tape,output);
-    const record = encode({ version: 2, venue: adapter.id, job, seq: prev.seq + 1, previous: prev.id,
+    const record = encode({ version: 3, venue: adapter.id, job, seq: prev.seq + 1, previous: prev.id,
       at, time, feeds, pages, discovery: job === 'discover' ? time : prev.discovery,
       sample: job === 'sample' ? time : prev.sample, catalog: job === 'discover' ? id : prev.catalog,
       state: job === 'sample' ? id : prev.state });
@@ -116,10 +116,19 @@ async function step(tape, adapter, job, ctx) {
 // time each response became available. Never allow a missing read to hit HTTP.
 export async function verifyTape({ file, adapter }) {
   const tape = journal(file,'market-event');
-  let prev = { id: null, seq: 0, time: 0 }, count = 0;
+  let prev = { id: null, seq: 0, time: 0 }, count = 0, archived = 0;
   for (const row of tape.chronological()) {
     const r = parse(tape,row,adapter.id);
     check(r.version >= (prev.version ?? 1) && r.previous === prev.id && r.seq === prev.seq + 1 && r.at >= prev.time && r.time >= r.at, 'chain-break');
+    // Previous releases are immutable checkpoints. Their own binaries
+    // reproduce those decisions. Verify every referenced object here too.
+    if (r.version < 3) {
+      for (const page of r.pages) if (!page.failed) readBlob(tape.root,page.id);
+      for (const id of [r.catalog,r.state]) if (id) readBlob(tape.root,id);
+      archived++;
+      prev = { ...r,id:row.record };
+      continue;
+    }
     let i = 0, last = r.at, bad = false;
     const read = async value => {
       const p = r.pages[i++];
@@ -140,7 +149,7 @@ export async function verifyTape({ file, adapter }) {
     prev = { ...r, id: row.record };
     count += i;
   }
-  return { seq: prev.seq, pages: count, id: prev.id };
+  return { seq: prev.seq, archived, pages: count, id: prev.id };
 }
 
 export async function runMarket({ file, adapter, clock = Date.now, fetchImpl = fetch, dataKey, dataSecret }) {
@@ -155,7 +164,8 @@ export async function runMarket({ file, adapter, clock = Date.now, fetchImpl = f
   }
   const h = head(tape, adapter.id);
   const report = adapter.report(inputs(tape, h, clock(), null));
-  return { venue: adapter.id, seq: h.seq, id: h.id, discovery: h.discovery, sample: h.sample, errors, ...report };
+  return { venue: adapter.id, health:{ version:3, freeBytes:fs.bavail * fs.bsize,
+    nextDue: (h.sample ?? clock()) + 300000, sourceErrors:errors.length }, seq: h.seq, id: h.id, discovery: h.discovery, sample: h.sample, errors, ...report };
 }
 
 export async function marketMain(adapter, argv = process.argv.slice(2)) {

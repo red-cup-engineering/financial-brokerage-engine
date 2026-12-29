@@ -65,7 +65,7 @@ export function observe(prior, quotes, at, allowEntry = true, research) {
     for (const row of pending.rows) {
       if (row.done || (entry && row.entry)) continue;
       const q = fresh.get(row.symbol);
-      const usable = q && q.rule === row.rule && q.time > cutoff;
+      const usable = q && q.group === row.group && q.rule === row.rule && q.time > cutoff;
       // An absent or stale quote may recover on the next timer. A real
       // adverse quote still cancels a limit on its first eligible check.
       if (search && !usable && at - cutoff < model.delay) continue;
