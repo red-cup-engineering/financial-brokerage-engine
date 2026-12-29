@@ -122,7 +122,7 @@ const testCodec = { seal: text => text, open: body => body };
 import { runSandbox, sandboxReport } from '../src/sandbox-execution.mjs';
 test('lost POST response survives restart, repeated lookups cannot duplicate entry, exit realizes actual cash', async t => {
   let now = 200, posts = 0, ack = null;
-  const ticket = { id: 'trial', symbol: 'AMD', trade: true, at: now, exitAt: 500,
+  const ticket = { id: 'trial', symbol: 'AMD', decision:'test',mandate:'test',quantity:1, at: now, exitAt: 500,
     coefficients: [1], limit: 100 * unit, fee: 0, edge: 0.01 };
   const args = { codec: testCodec, file: fixture(t).file, scope: 'tenant', venue: 'alpaca', environment: 'paper', ticket,
     clock: () => now, current: async () => {}, port: {
@@ -168,7 +168,7 @@ test('demo authorization can be revoked at the dispatch boundary and never permi
   let valid = true, writes = 0;
   const args = { codec: testCodec, file: fixture(t).file, scope: 'test', venue: 'kalshi', environment: 'demo',
     clock: () => 100, current: async () => { if (!valid) throw Error('revoked'); },
-    ticket: { id: 'test', symbol: 'event', trade: true, coefficients: [1], limit: 500000, fee: 20000, edge: 0.1, at: 99, exitAt: 200 },
+    ticket: { id: 'test', symbol: 'event', decision:'test',mandate:'test',quantity:1, limit: 500000, fee: 20000, edge: 0.1, at: 99, exitAt: 200 },
     port: { environment: 'demo', preflight: async () => {
       valid = false;
       return { cash: unit, at: 100, price: 500000 };
@@ -192,3 +192,23 @@ test('four of ten filled, cancelled remainder and corrected receipt settle once'
   assert.equal(corrected.fees,3);
   assert.throws(() => transition(corrected,{ ...correction,id:'late' }),/unresolved/);
 });
+
+import { mandate, decidePortfolio, authorized } from '../src/mandate.mjs';
+for (const [venue,environment,horizon] of [['kalshi','demo','contracts'],['alpaca','paper','stocks']]) {
+  test(venue+' public forecast is sized separately for two owners and excluded on withdrawal', () => {
+    const forecast = { at:20,expires:100,exitAt:500,audience:'public',horizon,trial:'t',source:'s',rule:'r',
+      group:'g',symbol:'ABC',limit:500000,fee:10000,capacity:10,uncertainty:0.02,edge:0.03 };
+    const grantFor = (scope,goal) => mandate({ scope,venue,environment,revision:'a',at:10,
+      input:{ capital:'20',loss:'3',units:'10',days:'2',goal,universe:'all' } });
+    const grant = grantFor('one','net');
+    const data = { scope:'one',venue,snapshot:{ environment,at:20,cash:'10',positions:[],orders:[] },
+      revision:'r',grant,orders:{ realized:-1 },forecasts:[forecast],now:30 };
+    assert.equal(decidePortfolio(data).target.quantity,3);
+    assert.equal(decidePortfolio({ ...data,scope:'two',grant:grantFor('two','conservative') }).target,null);
+    assert.equal(authorized({ ...grant,loss:999 },'one',venue,environment,30),false);
+    for (const change of [{ scope:'two' },{ now:100 },{ grant:null },{ blocked:true },
+        { snapshot:{ ...data.snapshot,positions:[{}] } }, { forecasts:[{ ...forecast,audience:'two' }] },
+        { orders:{ realized:1, unresolved:true } }])
+      assert.equal(decidePortfolio({ ...data,...change }).target,null);
+  });
+}

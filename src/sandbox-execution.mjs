@@ -56,12 +56,12 @@ function persist(store,old,order) {
   store.orders.set(order.client,order);
   return order;
 }
-function reserve(book, scope, symbol, id, side, limit, fee, quoteAt, at) {
+function reserve(book, scope, symbol, id, side, limit, fee, quoteAt, at, quantity) {
   const policy = { ...protocol, account: scope, expiresAt: at + 1 };
   // A higher exit price cannot increase a cash-funded long position.
   if (side === 'sell') policy.orderLimit = Number.MAX_SAFE_INTEGER;
   return transition(book, { type: 'reserve', id, account: scope, authority: policy.version, symbol,
-    at, quoteAt, side, quantity: 1, limit, fee }, policy);
+    at, quoteAt, side, quantity, limit, fee }, policy);
 }
 function totals(orders) {
   const last = orders.at(-1);
@@ -70,7 +70,7 @@ function totals(orders) {
     reconciliation: !last ? 'No orders' : last.book.halted ? 'Halted' : last.verified ? 'Matched' :
       finished.includes(last.status) ? 'Awaiting broker balance' : 'Outstanding',
     unresolved:Boolean(last && (!last.verified || last.book.halted)),
-    request:last?.request ?? null, quantity:last?.book.holdings[last.symbol]?.quantity ?? 0,
+    request:last?.request ?? null, quantity:last?.book.holdings[last.symbol]?.quantity ?? 0, partial:last?.partial ?? null, decision:last?.decision ?? null,
     reserved:last?.book.orders[last.request]?.remaining ?? 0,
     reviewAt:last?.reviewAt ?? (last ? last.updated + 1800000 : null), nextLookup:last?.nextLookup ?? null,
     symbol: last?.symbol ?? null, status: last?.status ?? 'idle', updated: last?.updated ?? null };
@@ -105,20 +105,29 @@ export async function runSandbox({ file, scope, venue, environment, clock, curre
     if (!receipt) return;
     guard(receipt.client === currentOrder.request && receipt.symbol === currentOrder.symbol &&
       receipt.side === (selling ? 'sell' : 'buy'), 'mismatched-order');
-    if (receipt.status === 'pending') return;
+    const expected = currentOrder.quantity ?? 1;
+    guard(Number.isSafeInteger(receipt.quantity) && receipt.quantity >= 0 && receipt.quantity <= expected,'invalid-receipt-size');
+    if (receipt.status === 'pending') {
+      if (receipt.quantity && receipt.quantity !== currentOrder.partial)
+        update({ partial:receipt.quantity, receipt });
+      return;
+    }
     const record = (type, fields = {}) => transition(currentOrder.book, { type, at: clock(),
       id: currentOrder.request + ':result', orderId: currentOrder.request, ...fields });
-    if (receipt.status === 'cancelled' || receipt.status === 'rejected') {
+    if (!receipt.quantity && (receipt.status === 'cancelled' || receipt.status === 'rejected')) {
       guard(receipt.quantity === 0, 'nonempty-cancellation');
       update({ status: selling ? 'held' : receipt.status, receipt, book: record(receipt.status) });
       return;
     }
-    guard(receipt.status === 'filled' && receipt.quantity === 1 && priceOk(receipt.price)
+    guard(['filled','cancelled'].includes(receipt.status) && receipt.quantity > 0 && priceOk(receipt.price)
       && Number.isSafeInteger(receipt.fee) && receipt.fee >= 0 &&
       (selling ? receipt.price >= currentOrder.limit : receipt.price <= currentOrder.limit), 'unexpected-fill');
-    const book = record('fill', { price: receipt.price, fee: receipt.fee, quantity: receipt.quantity });
-    if (selling) update({ status: 'closed', exit: receipt, book });
-    else update({ status: 'held', entry: receipt, book });
+    let book = record('fill',{ price:receipt.price, fee:receipt.fee, quantity:receipt.quantity });
+    if (receipt.quantity < expected) book = transition(book,{ type:'cancelled', at:clock(),
+      id:currentOrder.request+':remainder', orderId:currentOrder.request });
+    const quantity = selling ? expected-receipt.quantity : receipt.quantity;
+    update({ status:selling && !quantity ? 'closed' : 'held', quantity, partial:null, nextLookup:null,
+      [selling ? 'exit' : 'entry']:receipt, book });
   }
   async function submitOnce() {
     await current();
@@ -147,7 +156,7 @@ export async function runSandbox({ file, scope, venue, environment, clock, curre
     if (currentOrder.status !== 'held') await resolveAttempt();
     if (currentOrder.status === 'held' && clock() >= currentOrder.exitAt) {
       await current();
-      if (venue === 'kalshi') {
+      if (venue === 'kalshi' && currentOrder.horizon !== 'contracts') {
         const result = await port.settlement(currentOrder);
         if (result != null) {
           guard(result === 0 || result === unit, 'invalid-settlement');
@@ -163,21 +172,24 @@ export async function runSandbox({ file, scope, venue, environment, clock, curre
         const attempt = currentOrder.attempt + 1;
         await current();
         const request = digest([currentOrder.client, attempt]).slice(0, 40);
-        const book = reserve(currentOrder.book, scope, currentOrder.symbol, request, 'sell', exit.price, 0, exit.at, clock());
+        const book = reserve(currentOrder.book, scope, currentOrder.symbol, request, 'sell', exit.price, exit.fee ?? 0, exit.at, clock(),currentOrder.quantity ?? 1);
         update({ status: 'exit-unknown', misses:0, nextLookup:null, reviewAt:clock()+1800000, limit: exit.price, attempt, request, book });
         await submitOnce();
       }
     }
-  } else if (ticket?.trade && !ticket.entry && ticket.coefficients && !orders.some(o => o.ticket === ticket.id)) {
+  } else if (ticket?.decision && ticket.mandate && !orders.some(o => o.ticket === ticket.id)) {
+    const quantity = ticket.quantity;
+    const fullCost = (ticket.limit + ticket.fee) * quantity;
+    guard(priceOk(quantity) && quantity <= 100 && priceOk(fullCost),'invalid-size');
     const fresh = () => clock() >= ticket.at && clock() - ticket.at < clockLimit && clock() < ticket.exitAt;
-    guard(fresh() && priceOk(ticket.limit) && ticket.limit + ticket.fee <= protocol.orderLimit &&
+    guard(fresh() && priceOk(ticket.limit) && fullCost <= protocol.orderLimit &&
       ticket.edge > 0 && totals(orders).realized * unit > -protocol.lossLimit, 'risk-refused');
     await current();
     const entry = await port.preflight(ticket, 'buy');
     if (!entry) return totals(orders);
     guard(priceOk(entry.price) && entry.price <= ticket.limit && entry.at <= clock()
-      && clock() - entry.at < clockLimit && entry.cash >= ticket.limit + ticket.fee &&
-      (entry.available ?? entry.cash) >= ticket.limit + ticket.fee, 'unfunded-or-stale');
+      && clock() - entry.at < clockLimit && entry.cash >= fullCost &&
+      (entry.available ?? entry.cash) >= fullCost, 'unfunded-or-stale');
     await current();
     guard(fresh(), 'expired-decision');
     const client = digest([scope, ticket.id]).slice(0, 40);
@@ -187,8 +199,10 @@ export async function runSandbox({ file, scope, venue, environment, clock, curre
       return totals(load(store));
     }
     const book = reserve(openBooks(entry.cash), scope, ticket.symbol, client, 'buy',
-      ticket.limit, ticket.fee, entry.at, clock());
-    currentOrder = persist(store, null, { book, client, ticket: ticket.id, request: client,
+      ticket.limit, ticket.fee*quantity, entry.at, clock(),quantity);
+    currentOrder = persist(store, null, { book, client, ticket:ticket.id, request:client,
+      decision:ticket.decision, mandate:ticket.mandate, source:ticket.source, trial:ticket.trial,
+      security:ticket.security, horizon:ticket.horizon, quantity,
       status: 'entry-unknown', attempt: 0, symbol: ticket.symbol, limit: ticket.limit,
       exitAt: ticket.exitAt, rule: ticket.rule, updated: clock() });
     await submitOnce();

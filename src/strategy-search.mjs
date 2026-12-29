@@ -201,7 +201,7 @@ export function closeGroup(search,wave,rows,source) {
     search.action = next.action;
     const outcome = verdict === 'coverage' ? 'inconclusive' : 'rejected';
     search.history.push({ id:active.id, name:active.model.rule.name, number:active.number,
-      registered:active.at, at:wave.at, phase, outcome, verdict,
+      registered:active.at, at:wave.at, phase, outcome, verdict, [phase]:summarize(sample),
       validation:summarize(active.validation), holdout:summarize(active.holdout) });
     search.history = search.history.slice(-8);
     search.trigger = outcome === 'inconclusive' ? 'coverage' :

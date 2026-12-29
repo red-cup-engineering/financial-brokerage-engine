@@ -11,6 +11,7 @@
     "./strategy-search": "./src/strategy-search.mjs",
     "./portfolio": "./src/portfolio.mjs",
     "./research": "./src/research.mjs",
+    "./mandate": "./src/mandate.mjs",
     "./sandbox": "./src/sandbox-execution.mjs",
     "./orders": "./src/order-book.mjs",
     "./account-authority": "./src/account-authority.mjs",

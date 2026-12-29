@@ -45,6 +45,15 @@ export function observe(prior, quotes, at, allowEntry = true, research) {
   const decide = reason => { state.reason = reason; return state; };
   const pending = state.pending;
   if (state.search && state.search.stream !== research?.stream) throw Error('research-stream-mismatch');
+  if (research && state.search && !state.search.registryVersion) {
+    // Validation recorded against the old retrospective comparator cannot
+    // qualify a strategy under the prospective mandate protocol.
+    const previous = state.search;
+    state.search = { ...startSearch(research.stream),total:previous.total,labels:previous.labels,
+      attempts:previous.attempts,screened:previous.screened,history:previous.history,
+      retiredTrial:previous.active?.id ?? null };
+    if (pending) pending.beforeTrial = true;
+  }
   if (research && !state.search) {
     state.search = startSearch(research.stream);
     importControls(state.search,state.waves,state.training);
