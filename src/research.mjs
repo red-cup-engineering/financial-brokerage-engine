@@ -74,7 +74,7 @@ export async function researchTick({ file, scope, adapter, secret, universe, clo
   }
   let frame, state, failure;
   try {
-    frame = await adapter.collect({ read, startedAt, universe, pending: structuredClone(before.state.pending),
+    frame = await adapter.collect({ read, startedAt, captureVersion:adapter.captureVersion, universe, pending: structuredClone(before.state.pending),
       lastGroup: before.state.lastGroup, environment: secret?.environment });
     frame = withEvidence(JSON.parse(JSON.stringify(frame)),await classify(frame.documents,{ model:inferenceModel }));
   } catch {
@@ -91,7 +91,7 @@ export async function researchTick({ file, scope, adapter, secret, universe, clo
     state = advance(before.state, spec, frame, at);
   }
   const record = JSON.stringify({ stream, seq: before.seq + 1, previous: before.id,
-    startedAt, at, pages, universe, frame, failure, decision: state.decision, after: digest(state) });
+    startedAt, at, captureVersion:adapter.captureVersion, pages, universe, frame, failure, decision: state.decision, after: digest(state) });
   for (const bytes of bodies.values()) saveBlob(file,bytes);
   const id = saveBlob(file,Buffer.from(record));
   log.append(pointer,{ record:id,state:saveBlob(file,Buffer.from(JSON.stringify(state))) },'superseded-research-run');
@@ -130,7 +130,7 @@ export async function verifyResearch({ file, scope, adapter, environment }) {
       return { ...p, bytes };
     });
     if (!event.failure) {
-      const frame = await adapter.collect({ startedAt: event.startedAt, universe: event.universe, pending: structuredClone(state.pending),
+      const frame = await adapter.collect({ startedAt: event.startedAt, captureVersion:event.captureVersion ?? 1, universe: event.universe, pending: structuredClone(state.pending),
         environment, lastGroup: state.lastGroup, read: async url => {
           const p = responses.shift();
           check(p?.url === new URL(url).href, 'request-mismatch');
