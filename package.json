@@ -10,6 +10,7 @@
     "./journal": "./src/journal.mjs",
     "./tape": "./src/market-tape.mjs",
     "./strategy-search": "./src/strategy-search.mjs",
+    "./ranking": "./src/ranking-study.mjs",
     "./portfolio": "./src/portfolio.mjs",
     "./research": "./src/research.mjs",
     "./mandate": "./src/mandate.mjs",

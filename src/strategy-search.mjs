@@ -4,6 +4,8 @@ import { digest, fit, unit } from './experiment.mjs';
 // Grammar over adapter-supplied, decision-time facts. The same expression
 // is evaluated by the discovery screen and the frozen forward rule.
 const features = {
+  daily: ['fund weight','absolute daily move','daily move','log price'],
+  books: ['queue imbalance','relative spread','book move','YES midpoint'],
   contracts: ['queue imbalance','relative spread','price move','contract midpoint'],
   stocks: ['queue imbalance','relative spread','price move','margin forecast'],
   crypto: ['queue imbalance','relative spread','price move'],
@@ -53,7 +55,7 @@ function diagnostic(model,rows,forecast) {
   if (forecast) return mean(scores.map(({ y,p }) => y*y - (y-p)**2));
   const top = scores.sort((a,b) => b.p-a.p).slice(0,Math.ceil(scores.length/5));
   const baseline = Math.max(0,mean(scores.map(r => r.y)));
-  return mean(top.map(r => r.y - r.x[2])) - baseline;
+  return mean(top.map(r => r.y - (model.rule.daily ? 0.002 : r.x[2]))) - baseline;
 }
 export function propose(stream,groups,recent,trigger) {
   const forecast = stream === 'margins';
@@ -62,6 +64,7 @@ export function propose(stream,groups,recent,trigger) {
   const evaluation = groups.slice(cut);
   const board = [];
   for (const rule of grammar(stream)) {
+    if (stream==='daily') rule.daily=true;
     const model = train(rule,training);
     if (!model) continue;
     const scores = evaluation.map(g => diagnostic(model,g.rows,forecast));
@@ -80,7 +83,7 @@ export function propose(stream,groups,recent,trigger) {
   const first = board[0];
   if (!first || first.repeated) return null;
   return { model:train(first.rule,groups.flatMap(g => g.rows)), board,
-    screen:forecast ? 'Reduction in squared error versus zero' : 'Top fifth net return less spread and positive average return',
+    screen:stream==='daily' ? 'Top fifth stressed price return vs cash and equal weight' : forecast ? 'Reduction in squared error versus zero' : 'Top fifth net return less spread and positive average return',
     split:groups[cut-1].at, evidence:digest(groups) };
 }
 

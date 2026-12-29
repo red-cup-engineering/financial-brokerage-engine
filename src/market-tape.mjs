@@ -10,7 +10,7 @@ function load(tape,id) { return JSON.parse(readBlob(tape.root,id)); }
 function save(tape,bytes) { return saveBlob(tape.root,bytes); }
 function parse(tape,row,venue) {
   const r = load(tape,row.record);
-  check(r.seq === row.seq && r.venue === venue && [1,2,3,4,5,6].includes(r.version), 'wrong-stream');
+  check(r.seq === row.seq && r.venue === venue && [1,2,3,4,5,6,7].includes(r.version), 'wrong-stream');
   return r;
 }
 function head(tape,venue,pointer=tape.current()) {
@@ -18,8 +18,24 @@ function head(tape,venue,pointer=tape.current()) {
   if (!row) return { seq:0,id:null,time:0 };
   return { ...parse(tape,row,venue), id:row.record };
 }
-function inputs(tape, prev, at, read, version = 6) {
-  return { at, read, research:version >= 2 ? { seq:prev.seq+1, previous:prev.id, version } : undefined, catalog: prev.catalog ? load(tape, prev.catalog) : null,
+// A new study can learn from already-sealed captures. Anchor at the
+// parent record, never the current tape head, including during replay.
+function* earlierSamples(tape,prev) {
+  const samples=[];
+  let r=prev;
+  for (let i=0;i<140 && r.id && r.version>=3 && samples.length<120;i++) {
+    if (r.job==='sample') samples.push(r);
+    if (!r.previous) break;
+    const prior=load(tape,r.previous);
+    check(prior.seq===r.seq-1 && prior.venue===r.venue,'invalid-study-parent');
+    r={ ...prior,id:r.previous };
+  }
+  for (const { id,pages,time } of samples.reverse()) yield {
+    id,time,pages,decode:page=>load(tape,page.id)
+  };
+}
+function inputs(tape, prev, at, read, version = 7) {
+  return { at, read, earlierSamples:()=>earlierSamples(tape,prev), research:version >= 2 ? { seq:prev.seq+1, previous:prev.id, version } : undefined, catalog: prev.catalog ? load(tape, prev.catalog) : null,
     state: prev.state ? load(tape, prev.state) : null };
 }
 function resource(adapter, value) {
@@ -36,7 +52,7 @@ function capture(adapter, ctx, pages, clock, tape, fetchImpl) {
     const delay = last + (url.hostname.endsWith('sec.gov') ? 240 : url.pathname.endsWith('/events') ? 1200 : 350) - Date.now();
     if (delay > 0 && fetchImpl === fetch) await wait(delay);
     last = Date.now();
-    const headers = { Accept: format === 'bytes' ? '*/*' : 'application/json', 'User-Agent': '561 Group ASSIST ops@561.group' };
+    const headers = { Accept: format === 'bytes' ? '*/*' : 'application/json', 'User-Agent': url.hostname.endsWith('.sec.gov') ? '561 Group ASSIST ops@561.group' : 'ASSIST-Research/1.0' };
     if (url.origin === 'https://data.alpaca.markets' && url.pathname.startsWith('/v2/stocks/')) {
       check(ctx.dataKey && ctx.dataSecret, 'missing-deployment-feed');
       headers['APCA-API-KEY-ID'] = ctx.dataKey;
@@ -99,7 +115,7 @@ async function step(tape, adapter, job, ctx) {
     check(time >= at && pages.every(p => p.sent >= at && p.at <= time), 'invalid-receipt-time');
     const output = encode(result);
     const id = save(tape,output);
-    const record = encode({ version: 6, venue: adapter.id, job, seq: prev.seq + 1, previous: prev.id,
+    const record = encode({ version: 7, venue: adapter.id, job, seq: prev.seq + 1, previous: prev.id,
       at, time, feeds, pages, discovery: job === 'discover' ? time : prev.discovery,
       sample: job === 'sample' ? time : prev.sample, catalog: job === 'discover' ? id : prev.catalog,
       state: job === 'sample' ? id : prev.state });
@@ -164,7 +180,7 @@ export async function runMarket({ file, adapter, clock = Date.now, fetchImpl = f
   }
   const h = head(tape, adapter.id);
   const report = adapter.report(inputs(tape, h, clock(), null));
-  return { venue: adapter.id, health:{ version:6, lowSpace:errors.some(e => e.job === 'storage'),
+  return { venue: adapter.id, health:{ version:7, lowSpace:errors.some(e => e.job === 'storage'),
     nextDue: (h.sample ?? clock()) + 300000, sourceErrors:errors.length }, seq: h.seq, id: h.id, discovery: h.discovery, sample: h.sample, errors, ...report };
 }
 
