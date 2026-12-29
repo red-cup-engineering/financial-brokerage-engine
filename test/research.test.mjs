@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DatabaseSync } from 'node:sqlite';
+import { journal } from '../src/journal.mjs';
+import { writeFileSync, unlinkSync } from 'node:fs';
+import { gzipSync } from 'node:zlib';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -95,7 +97,7 @@ function fixture(t) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const adapter = { spec, origins: { 'https://fixture.example': null },
     collect: async ({ read }) => (await read('https://fixture.example/quote')).value };
-  return { file: join(root, 'journal.db'), scope: 'a', adapter, clock: () => 123,
+  return { file: join(root, 'journal.seavt'), scope: 'a', adapter, clock: () => 123,
     fetchImpl: async () => Response.json(frame(123)) };
 }
 test('two workers publish once and original bytes replay after restart, with tampering detected', async t => {
@@ -106,11 +108,9 @@ test('two workers publish once and original bytes replay after restart, with tam
   assert.equal(researchReport({ ...args, scope: 'b' }).seq, 0);
   const verified = await verifyResearch(args);
   assert.equal(verified.id, researchReport(args).id);
-  const db = new DatabaseSync(args.file);
-  db.exec("UPDATE events SET record = '{}'");
-  db.close();
-  await assert.rejects(verifyResearch(args), /chain-break/);
-  assert.throws(() => researchReport(args), /head-mismatch/);
+  writeFileSync(join(args.file,'blobs',verified.id.slice(0,2),verified.id+'.gz'),gzipSync('{}'));
+  await assert.rejects(verifyResearch(args), /corrupt-blob/);
+  assert.throws(() => researchReport(args), /corrupt-blob/);
 });
 test('revocation during collection blocks publication and secrets never follow redirects', async t => {
   const args = fixture(t);
@@ -174,9 +174,8 @@ test('lost POST response survives restart, repeated lookups cannot duplicate ent
   statement.cash++;
   assert.equal((await runSandbox(next)).halted, 'statement-mismatch');
   assert.equal(posts, 2);
-  const db = new DatabaseSync(args.file);
-  try { db.exec('DELETE FROM sandbox_log WHERE seq=(SELECT MAX(seq) FROM sandbox_log)'); }
-  finally { db.close(); }
+  const id = journal(args.file,'sandbox-order',args.scope).newest().next().value.body;
+  unlinkSync(join(args.file,'blobs',id.slice(0,2),id+'.gz'));
   await assert.rejects(runSandbox(next), /order-journal-mismatch/);
   assert.equal(posts, 2);
 });

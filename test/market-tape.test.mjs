@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DatabaseSync } from 'node:sqlite';
+import { journal } from '../src/journal.mjs';
+import { writeFileSync } from 'node:fs';
+import { gzipSync } from 'node:zlib';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,7 +12,7 @@ import { observe, portfolioReport } from '../src/portfolio.mjs';
 test('independent source tape replays original time, retains last good catalog on outage and detects corruption', async t => {
   const dir = mkdtempSync(join(tmpdir(),'public-study-'));
   t.after(() => rmSync(dir,{ force:true,recursive:true }));
-  const file = join(dir,'market.db');
+  const file = join(dir,'market.seavt');
   let now = 1000, down = false;
   const adapter = {
     id: 'study', origins: ['https://public.example'], refresh: 1000,
@@ -33,10 +35,9 @@ test('independent source tape replays original time, retains last good catalog o
   assert.equal(next.errors[0].reason,'http-403');
   assert.equal(next.value,302000);
   assert.equal((await verifyTape(args)).pages,3);
-  const db = new DatabaseSync(file);
-  db.exec("UPDATE tape SET record = '{}' WHERE seq=2");
-  db.close();
-  await assert.rejects(verifyTape(args), /corrupt-record/);
+  const id = journal(file,'market-event').newest().next().value.record;
+  writeFileSync(join(file,'blobs',id.slice(0,2),id+'.gz'),gzipSync('{}'));
+  await assert.rejects(verifyTape(args), /corrupt-blob/);
 });
 
 function panel(time, bid = 1000000) {
@@ -123,7 +124,7 @@ test('replayed market research survives restarts and duplicate timer invocations
       const { data,at } = await read(url);
       return observe(state,data,at,true,{...research,stream:'stocks'});
     }, report:({state}) => portfolioReport(state) };
-  const args = { file:join(dir,'test.db'),clock:() => now,adapter,
+  const args = { file:join(dir,'test.seavt'),clock:() => now,adapter,
     fetchImpl:async () => Response.json(panel(now).map((q,i) => ({ ...q,buySize:i+1 }))) };
   let last;
   for (let i=0;i<10;i++) for (const dt of [1,300001,3600002]) {

@@ -5,6 +5,8 @@
   "exports": {
     ".": "./src/engine.mjs",
     "./experiment": "./src/experiment.mjs",
+    "./account-archive": "./src/account-archive.mjs",
+    "./journal": "./src/journal.mjs",
     "./tape": "./src/market-tape.mjs",
     "./strategy-search": "./src/strategy-search.mjs",
     "./portfolio": "./src/portfolio.mjs",
@@ -20,6 +22,7 @@
     "test:account-observation": "node --test test/account-observation.test.mjs"
   },
   "dependencies": {
+    "@red-cup-engineering/computer-file-engineering-services-section": "^0.8.17-dev.0",
     "@red-cup-engineering/computer-code-engine": "^0.1.0",
     "@red-cup-engineering/semiotic-eavt-engineering-services-section": "^0.6.0",
     "@red-cup-engineering/semiotic-content-address-system": "^0.1.5",
