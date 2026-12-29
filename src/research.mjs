@@ -1,3 +1,4 @@
+import { validatedForecast } from './campaign.mjs';
 import { journal, saveBlob, readBlob } from './journal.mjs';
 import { createHash } from 'node:crypto';
 import { advance, digest, initialState, protocol, summary } from './experiment.mjs';
@@ -144,14 +145,14 @@ export async function verifyResearch({ file, scope, adapter, environment }) {
   return { seq, id: previous, ...summary(state, spec) };
 }
 
-// The sandbox worker accepts only a freshly recorded proposal from the
-// current experiment. No order inputs are taken from the dashboard or chat.
-export function sandboxTicket({ file, scope, adapter: { spec }, clock }) {
+// A forecast carries evidence, never authority to send an order.
+export function studyForecast({ file, scope, adapter:{ spec }, clock }) {
   const stream = streamId(scope,spec), log = journal(file,'research-event',stream);
-  const pointer = log.current();
-  const { state } = head(log,stream,spec,pointer);
+  const { state,id } = head(log,stream,spec,log.current());
   const ticket = state.pending;
-  if (!ticket?.trade || ticket.entry || ticket.at !== state.at || state.gaps || state.book.halted ||
-      state.rows.length < protocol.training || clock() - state.at > protocol.maxQuoteAge) return null;
-  return ticket;
+  if (state.phase !== 'eligible' || ticket?.phase !== state.phase || !ticket.trade ||
+      ticket.entry || ticket.at !== state.at || state.book.halted || clock() < ticket.at ||
+      clock()-ticket.at >= protocol.maxQuoteAge) return null;
+  return validatedForecast({ ...ticket, source:id, trial:state.experiment,
+    expires:ticket.at + protocol.maxQuoteAge, audience:scope, horizon:spec.kind });
 }

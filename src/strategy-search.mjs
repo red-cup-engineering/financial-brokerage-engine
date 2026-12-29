@@ -1,9 +1,10 @@
+import { successor } from './campaign.mjs';
 import { digest, fit, unit } from './experiment.mjs';
 
 // Grammar over adapter-supplied, decision-time facts. The same expression
 // is evaluated by the discovery screen and the frozen forward rule.
 const features = {
-  contracts: ['queue imbalance','relative spread','price move','event probability signal'],
+  contracts: ['queue imbalance','relative spread','price move','quoted midpoint'],
   stocks: ['queue imbalance','relative spread','price move','margin forecast'],
   crypto: ['queue imbalance','relative spread','price move'],
   margins: ['sales growth','operating margin','year-over-year change'],
@@ -89,7 +90,7 @@ export const design = Object.freeze({ validation, holdout, block:4, budget:4, mi
 export function startSearch(stream) {
   if (!['contracts','stocks','crypto'].includes(stream)) throw Error('unknown-research-stream');
   return { stream, total:0, labels:0, attempts:0, screened:0, history:[], groups:[],
-    active:null, trigger:'initial', action:'Collecting discovery groups' };
+    active:null, registryVersion:2, trigger:'initial', action:'Collecting discovery groups' };
 }
 function learn(search,wave,rows) {
   const { groups } = search;
@@ -117,10 +118,9 @@ const rationale = {
   benchmark:'Replace a rule that failed to beat uniform allocation',
   unstable:'Prefer simpler rules with stronger worst-period scores',
   holdout:'Start a new search without fitting to holdout outcomes',
-  review:'Queue the survivor for review and investigate an alternative',
 };
 export function register(search,at,source) {
-  if (search.active) return;
+  if (search.active || at < search.resumeAt) return;
   const groups = search.groups.filter(g => g.count >= 3 && coverage(g) >= design.minCoverage);
   const labels = groups.reduce((n,g) => n+g.rows.length,0);
   if (groups.length < design.minGroups || labels < design.minLabels) {
@@ -140,7 +140,7 @@ export function register(search,at,source) {
   search.screened += proposal.board.length;
   const rule = { stream:search.stream, number, parent:parent?.id ?? null, at, source,
     objective:'One-hour long-only net P&L after stress versus cash and uniform allocation',
-    rationale:rationale[search.trigger], alpha, design:{ ...design, holdout:horizon }, ...proposal };
+    rationale:rationale[search.trigger], alpha, design:{ ...design, holdout:horizon, replication:24, shadow:24, eligible:24 }, ...proposal };
   search.active = { id:digest(rule), ...rule, phase:'validation', validation:[], holdout:[] };
   search.action = 'Test the frozen rule on new quotes';
 }
@@ -176,27 +176,37 @@ export function closeGroup(search,wave,rows,source) {
   const active = search.active;
   search.total++;
   search.labels += wave.count;
-  if (active?.phase !== 'holdout') learn(search,wave,rows);
+  if (!active || active.phase === 'validation') learn(search,wave,rows);
   if (active) {
+    if (wave.at <= (active.lastClosed ?? 0)) throw Error('non-forward-observation');
+    active.lastClosed = wave.at;
     if (wave.at <= active.at || wave.at <= (active[active.phase].at(-1)?.at ?? active.validation.at(-1)?.at ?? 0))
       throw Error('non-forward-observation');
     const phase = active.phase, sample = active[phase];
     sample.push(wave);
     if (sample.length < active.design[phase] && !wave.selectedGap && coverage(wave) >= design.minCoverage) return;
     const verdict = assess(sample,phase === 'holdout' ? active.alpha : null);
-    if (phase === 'validation' && verdict === 'pass') {
-      active.phase = 'holdout';
-      search.action = 'Keep the rule frozen through the independent holdout';
+    const next = successor(phase,verdict,active.number,wave.at);
+    if (verdict === 'pass') {
+      active.completed ??= {};
+      active.completed[phase] = summarize(sample);
+      active.phase = next.phase;
+      active[active.phase] = [];
+      active.design[active.phase] ??= 24;
+      active.error = Math.sqrt(mean(sample.map(r => r.mse ?? 0)));
+      search.action = next.action;
       return;
     }
-    const outcome = verdict === 'coverage' ? 'inconclusive' : verdict === 'pass' ? 'review' : 'rejected';
+    if (next.resumeAt) search.resumeAt = next.resumeAt;
+    search.action = next.action;
+    const outcome = verdict === 'coverage' ? 'inconclusive' : 'rejected';
     search.history.push({ id:active.id, name:active.model.rule.name, number:active.number,
       registered:active.at, at:wave.at, phase, outcome, verdict,
       validation:summarize(active.validation), holdout:summarize(active.holdout) });
     search.history = search.history.slice(-8);
-    search.trigger = outcome === 'review' ? 'review' : outcome === 'inconclusive' ? 'coverage' :
+    search.trigger = outcome === 'inconclusive' ? 'coverage' :
       phase === 'holdout' ? 'holdout' : verdict;
-    if (phase === 'holdout' || verdict === 'coverage' || search.attempts % design.budget === 0) search.groups = [];
+    if (phase !== 'validation' || verdict === 'coverage' || search.attempts % design.budget === 0) search.groups = [];
     search.active = null;
   }
   register(search,wave.at,source);
@@ -204,7 +214,7 @@ export function closeGroup(search,wave,rows,source) {
 export function searchReport(search) {
   const { active,groups,...report } = search;
   if (!active) return { ...report, discovery:groups.length };
-  const { board,validation,holdout,...rule } = active;
+  const { board,validation,holdout,replication,shadow,eligible,...rule } = active;
   return { ...report, active:{ ...rule, alternatives:board.slice(1,5), winner:board[0],
-    validation:summarize(validation), holdout:{ groups:holdout.length }, goal:active.design[active.phase] } };
+    validation:summarize(validation), holdout:{ groups:holdout.length }, progress:active[active.phase].length, goal:active.design[active.phase] } };
 }

@@ -1,3 +1,4 @@
+import { validatedForecast } from './campaign.mjs';
 import { digest, fit, protocol, unit } from './experiment.mjs';
 import { openBooks, transition, reservedCash } from './order-book.mjs';
 
@@ -29,6 +30,7 @@ export function observe(prior, quotes, at, allowEntry = true, research) {
     weights: null, pending: null, last: {}, reason: 'Waiting for a complete book', gaps: 0 };
   if (!Number.isSafeInteger(at) || at < (state.at ?? 0)) throw Error('portfolio-clock');
   state.at = at;
+  state.forecasts = [];
   const fresh = new Map();
   for (const q of quotes) {
     if (!valid(q) || q.time > at || at - q.time > model.maxAge) continue;
@@ -108,7 +110,7 @@ export function observe(prior, quotes, at, allowEntry = true, research) {
     if (pending.rows.some(r => !r.done)) return decide('Unpriced holding · new entries blocked');
     const rows = pending.rows.filter(r => !r.gap);
     const filled = pending.rows.filter(r => r.filled);
-    const eligible = rows.filter(r => r.fillable);
+    const eligible = rows.filter(r => r.fillable && r.control);
     const missing = pending.rows.length - rows.length;
     state.gaps += missing;
     if (!search && !state.weights) {
@@ -117,7 +119,8 @@ export function observe(prior, quotes, at, allowEntry = true, research) {
     const wave = { at, count: rows.length, missing, fills: filled.length,
       missed: pending.rows.filter(r => r.missed).length,
       net: filled.reduce((s,r) => s + r.net, 0), stress: filled.reduce((s,r) => s + r.stress, 0),
-      uniform: eligible.length ? mean(eligible.map(r => r.net)) * filled.length : 0 };
+      uniform: eligible.reduce((sum,r) => sum + r.net,0),
+      mse: rows.length ? mean(rows.map(r => ((r.estimate ?? 0)-r.net/r.entry)**2)) : null };
     state.pending = null;
     if (search) {
       wave.selectedGap = pending.rows.some(r => r.selected && r.gap);
@@ -127,7 +130,7 @@ export function observe(prior, quotes, at, allowEntry = true, research) {
         return decide('Closed the pre-registration control group');
       }
       const previous = search.active?.id;
-      closeGroup(search,wave,rows.map(r => [r.x,r.net/r.entry]),research);
+      closeGroup(search,wave,rows.filter(r => r.fillable).map(r => [r.x,r.net/r.entry]),research);
       // All orders closed. Older movements are in immutable tape snapshots.
       // Keep cumulative cash, fees and P&L across every hypothesis.
       if (previous !== search.active?.id && !Object.keys(state.book.holdings).length && !reservedCash(state.book)) {
@@ -175,6 +178,16 @@ export function observe(prior, quotes, at, allowEntry = true, research) {
   if (rows.length < 3) return decide('Insufficient distinct groups');
   state.last = marks;
   rows.sort((a,b) => b.estimate - a.estimate || a.symbol.localeCompare(b.symbol));
+  // Precommit an investable reference portfolio before any fill is observed.
+  const controls = new Map();
+  let slots = 0, budget = Math.min(state.book.cash,protocol.exposureLimit);
+  for (const r of [...rows].sort((a,b) => a.id.localeCompare(b.id))) {
+    if (slots === model.maxPositions || (controls.get(r.sector) ?? 0) >= 2 || budget < r.limit + r.fee) continue;
+    budget -= r.limit + r.fee;
+    slots++;
+    r.control = true;
+    controls.set(r.sector,(controls.get(r.sector) ?? 0)+1);
+  }
   const sectors = new Map();
   let count = 0;
   for (const r of rows) {
@@ -187,6 +200,14 @@ export function observe(prior, quotes, at, allowEntry = true, research) {
     sectors.set(r.sector,(sectors.get(r.sector) ?? 0) + 1);
     count++;
     r.selected = true;
+    if (search?.active?.phase === 'eligible') {
+      const q = fresh.get(r.symbol);
+      const forecast = validatedForecast({ ...r, trial:search.active.id,source:research.previous,
+        at, expires:q.time + model.maxAge, exitAt:at + model.horizon, edge:r.estimate,
+        uncertainty:search.active.error, capacity:Math.floor(q.sellSize),horizon:search.stream,
+        audience:'public' });
+      if (forecast) state.forecasts.push(forecast);
+    }
   }
   state.pending = { at, exit: at + model.horizon, rows };
   return decide(count ? 'Reserved virtual entries' : (state.weights || search?.active) ? 'No margin after stress' : 'Training on later quotes');
@@ -201,6 +222,6 @@ export function portfolioReport(state) {
     cash: book.cash / unit, pnl: book.pnl / unit, fees: book.fees / unit, weights: state.weights,
     validation: search ? performance(search.active?.validation ?? []) :
       performance(waves.slice(model.training, model.training + model.validation)),
-    research: search && searchReport(search),
+    forecasts:state.forecasts ?? [], research: search && searchReport(search),
     orders: pending?.rows.filter(r => r.selected).map(r => r.symbol) ?? [] };
 }

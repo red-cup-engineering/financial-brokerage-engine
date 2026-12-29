@@ -52,9 +52,10 @@ test('failures drive different successors, with a finite budget before fresh dis
   }
   assert.equal(s.active,null);
   for (let i=0;i<8;i++) close(s);
-  assert.equal(s.active.number,5);
+  assert.equal(s.active,null);
+  assert.ok(s.resumeAt > s.total + 100000);
 });
-test('feed failures trigger recovery, a failed holdout is retired and a survivor only reaches review', () => {
+test('feed failures trigger recovery, a failed holdout is retired and a survivor must replicate and shadow before eligibility', () => {
   for (const failure of [{ missing:20 },{selectedGap:true}]) {
     const s = ready();
     close(s,failure);
@@ -65,8 +66,16 @@ test('feed failures trigger recovery, a failed holdout is retired and a survivor
     const s = ready();
     for (let i=0;i<24;i++) close(s);
     for (let i=0;i<48;i++) close(s,pass ? {} : {stress:-1});
+    if (pass) {
+      assert.equal(s.active.phase,'replication');
+      for (let i=0;i<24;i++) close(s);
+      assert.equal(s.active.phase,'shadow');
+      for (let i=0;i<24;i++) close(s);
+      assert.equal(s.active.phase,'eligible');
+      for (let i=0;i<24;i++) close(s,{ stress:-1 });
+    }
     assert.equal(s.active,null);
-    assert.equal(s.history[0].outcome,pass ? 'review' : 'rejected');
+    assert.equal(s.history[0].outcome,'rejected');
     assert.equal(s.groups.length,0);
     for (let i=0;i<8;i++) close(s);
     assert.equal(s.active.parent,s.history[0].id);

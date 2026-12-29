@@ -164,7 +164,7 @@ export async function runMarket({ file, adapter, clock = Date.now, fetchImpl = f
   }
   const h = head(tape, adapter.id);
   const report = adapter.report(inputs(tape, h, clock(), null));
-  return { venue: adapter.id, health:{ version:3, freeBytes:fs.bavail * fs.bsize,
+  return { venue: adapter.id, health:{ version:3, lowSpace:errors.some(e => e.job === 'storage'),
     nextDue: (h.sample ?? clock()) + 300000, sourceErrors:errors.length }, seq: h.seq, id: h.id, discovery: h.discovery, sample: h.sample, errors, ...report };
 }
 
