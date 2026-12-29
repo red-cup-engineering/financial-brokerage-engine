@@ -5,6 +5,7 @@
   "exports": {
     ".": "./src/engine.mjs",
     "./experiment": "./src/experiment.mjs",
+    "./account-panel": "./src/account-panel.mjs",
     "./account-archive": "./src/account-archive.mjs",
     "./journal": "./src/journal.mjs",
     "./tape": "./src/market-tape.mjs",
