@@ -17,6 +17,22 @@ export function startRanking(stream) {
     history:[],training:[],active:null,pending:null,trigger:'initial' };
 }
 
+// A version 7 tape must reproduce its original presentation of interrupted
+// intervals. Upgrade a running study without altering any frozen decision.
+export function upgradeRanking(s) {
+  if (s.version===2) return;
+  s.version=2;
+  s.hold=1;
+  for (const row of s.active?.results ?? []) {
+    row.attempted=row.forward;
+    if (row.missing) row.forward=false;
+  }
+  if (s.last) {
+    s.last.attempted=s.last.forward;
+    if (s.last.missing) s.last.forward=false;
+  }
+}
+
 function launch(s,frame) {
   if (s.active || s.training.length<6) return;
   const prior = s.history.at(-1);
@@ -25,8 +41,10 @@ function launch(s,frame) {
   const { model,board,evidence,split } = choice;
   const number = ++s.attempts;
   s.screened+=board.length;
-  const id = digest([s.version,s.stream,number,frame.id,evidence,model]);
-  s.active={ id,number,parent:prior?.id ?? null,trigger:s.trigger,model,registered:frame.at,
+  const identity=[s.version,s.stream,number,frame.id,evidence,model];
+  if (s.version>=2) identity.push(s.hold);
+  const id=digest(identity);
+  s.active={ id,number,...(s.version>=2 && {hold:s.hold}),parent:prior?.id ?? null,trigger:s.trigger,model,registered:frame.at,
     source:frame.id,received:frame.received,evidence,split,phase:'validation',results:[],
     alternatives:board.slice(0,4).map(({rule,score})=>({ name:rule.name,score })) };
 }
@@ -40,6 +58,7 @@ function assess(s,result) {
     stress:result.missing ? null : mean(rows.map(r=>r.stress)),
     control:mean(rows.map(r=>r.control)),wins:rows.filter(r=>r.stress>Math.max(0,r.control)).length,
     missing:rows.reduce((n,r)=>n+r.missing,0),prospective:rows.filter(r=>r.forward).length };
+  if (s.version>=2) score.attempted=rows.filter(r=>r.attempted).length;
   const verdict = score.missing ? 'coverage' : score.stress<=0 ? 'costs' :
     score.stress<=score.control ? 'benchmark' : score.wins<4 ? 'unstable' : 'pass';
   if (verdict==='pass' && trial.phase==='validation') {
@@ -49,10 +68,18 @@ function assess(s,result) {
     return;
   }
   const { id,number,registered,phase,validation }=trial;
-  s.history.push({ id,number,name:trial.model.rule.name,registered,at:result.at,phase,validation,score,verdict });
+  s.history.push({ id,number,name:trial.model.rule.name,registered,at:result.at,phase,validation,score,verdict,
+    ...(s.version>=2 && {hold:s.hold}) });
   s.history=s.history.slice(-8);
   s.trigger=verdict==='pass' ? 'replicate' : verdict;
   s.active=null;
+  // Repeated cost failures test whether the edge needs longer to develop.
+  // Rebuild controls. Returns over a prior horizon cannot train this one.
+  if (s.version>=2 && verdict==='costs' && s.history.at(-2)?.verdict==='costs' &&
+      (s.history.at(-2).hold ?? 1)===s.hold) {
+    s.hold=s.hold===1 ? 3 : s.hold===3 ? 6 : 1;
+    s.training=[];
+  }
   if (phase==='holdout' || verdict==='coverage') s.training=[];
 }
 
@@ -87,15 +114,23 @@ function finish(s,frame,quotes,plan) {
       net:missing || gap ? null : selected.length ? mean(selected.map(r=>r[0])) : 0,
       stress:missing || gap ? null : selected.length ? mean(selected.map(r=>r[1])) : 0,
       control:control.length ? mean(control) : 0 };
+    if (s.version>=2) {
+      result.attempted=p.attempted ?? p.forward;
+      result.forward=Boolean(p.forward && !result.missing && p.entryAt>p.received && !frame.historical);
+    }
     s.last={ ...result,trial:s.active.id,symbols:p.picks };
     assess(s,result);
   }
   s.pending=null;
 }
 
-// Mutates only caller-owned state. Frames are strictly increasing in market
-// time. Repeated publications and historical corrections cannot score twice.
-export function rankFrame(s,frame) {
+/** Advance caller-owned state once per market time.
+ * @param {object} s Persisted experiment state
+ * @param {{at:number,received:number,id:string,rows:object[],historical?:boolean,gap?:boolean}} frame Times in UTC milliseconds
+ * @param {number} version Version 1 reproduces market tape 7.
+ */
+export function rankFrame(s,frame,version=2) {
+  if (version>=2) upgradeRanking(s);
   const plan=plans[s.stream],daily=s.stream==='daily';
   if (!Number.isSafeInteger(frame.at) || !Number.isSafeInteger(frame.received) ||
       frame.at>frame.received || !frame.id) throw Error('invalid-ranking-frame');
@@ -127,6 +162,13 @@ export function rankFrame(s,frame) {
       }
       if (!p.broken) return;
     }
+    if (!p.broken && p.step<plan.lag+(s.hold ?? 1)) {
+      for (const r of p.rows) {
+        const q=quotes.get(r.key);
+        if (!q || (daily && Math.abs(q.ask/r.entry-1)>0.3)) r.entry=null;
+      }
+      return;
+    }
     finish(s,frame,p.broken ? new Map() : quotes,plan);
   }
   if (!continuous || frame.gap) return;
@@ -155,7 +197,7 @@ export function rankFrame(s,frame) {
       picks.push(r.symbol);
     }
   }
-  s.pending={ at:frame.at,received:frame.received,step:0,forward:!frame.historical,rows,picks };
+  s.pending={ at:frame.at,received:frame.received,step:0,...(s.version>=2 && {attempted:!frame.historical}),forward:!frame.historical,rows,picks };
 }
 
 export function rankingReport(s) {
@@ -163,10 +205,13 @@ export function rankingReport(s) {
   const { active,pending,previous,training,last,...report }=s;
   const step=pending?.step;
   const next=step==null ? 'Wait for comparable prices' : step<plans[s.stream].lag ?
-    'Check later entry prices' : 'Measure exit against cash and the full panel';
+    'Check later entry prices' : step+1<plans[s.stream].lag+(s.hold ?? 1) ?
+    'Track holdings until the scheduled exit' : 'Measure exit against cash and the full panel';
   return { ...report,training:training.length,next,
     method:s.stream==='daily' ? 'Daily stock marks' : 'Short interval YES books',
-    active:active && { ...active,results:undefined,progress:active.results.length },
+    active:active && { ...active,results:undefined,progress:active.results.length,
+      attemptsForward:active.results.filter(r=>r.attempted ?? r.forward).length,
+      completedForward:active.results.filter(r=>r.forward && !r.missing).length },
     pending:pending && { at:pending.at,count:pending.rows.length,step,
       selected:pending.picks.length,examples:pending.picks.slice(0,6) },
     last:last && { ...last,symbols:last.symbols.slice(0,6) } };

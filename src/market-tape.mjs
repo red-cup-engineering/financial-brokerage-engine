@@ -10,7 +10,7 @@ function load(tape,id) { return JSON.parse(readBlob(tape.root,id)); }
 function save(tape,bytes) { return saveBlob(tape.root,bytes); }
 function parse(tape,row,venue) {
   const r = load(tape,row.record);
-  check(r.seq === row.seq && r.venue === venue && [1,2,3,4,5,6,7].includes(r.version), 'wrong-stream');
+  check(r.seq === row.seq && r.venue === venue && [1,2,3,4,5,6,7,8].includes(r.version), 'wrong-stream');
   return r;
 }
 function head(tape,venue,pointer=tape.current()) {
@@ -34,7 +34,7 @@ function* earlierSamples(tape,prev) {
     id,time,pages,decode:page=>load(tape,page.id)
   };
 }
-function inputs(tape, prev, at, read, version = 7) {
+function inputs(tape, prev, at, read, version = 8) {
   return { at, read, earlierSamples:()=>earlierSamples(tape,prev), research:version >= 2 ? { seq:prev.seq+1, previous:prev.id, version } : undefined, catalog: prev.catalog ? load(tape, prev.catalog) : null,
     state: prev.state ? load(tape, prev.state) : null };
 }
@@ -115,7 +115,7 @@ async function step(tape, adapter, job, ctx) {
     check(time >= at && pages.every(p => p.sent >= at && p.at <= time), 'invalid-receipt-time');
     const output = encode(result);
     const id = save(tape,output);
-    const record = encode({ version: 7, venue: adapter.id, job, seq: prev.seq + 1, previous: prev.id,
+    const record = encode({ version: 8, venue: adapter.id, job, seq: prev.seq + 1, previous: prev.id,
       at, time, feeds, pages, discovery: job === 'discover' ? time : prev.discovery,
       sample: job === 'sample' ? time : prev.sample, catalog: job === 'discover' ? id : prev.catalog,
       state: job === 'sample' ? id : prev.state });
@@ -180,7 +180,7 @@ export async function runMarket({ file, adapter, clock = Date.now, fetchImpl = f
   }
   const h = head(tape, adapter.id);
   const report = adapter.report(inputs(tape, h, clock(), null));
-  return { venue: adapter.id, health:{ version:7, lowSpace:errors.some(e => e.job === 'storage'),
+  return { venue: adapter.id, health:{ version:8, lowSpace:errors.some(e => e.job === 'storage'),
     nextDue: (h.sample ?? clock()) + 300000, sourceErrors:errors.length }, seq: h.seq, id: h.id, discovery: h.discovery, sample: h.sample, errors, ...report };
 }
 
