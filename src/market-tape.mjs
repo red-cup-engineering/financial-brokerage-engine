@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { gzipSync, gunzipSync } from 'node:zlib';
-import { renameSync, writeFileSync } from 'node:fs';
+import { renameSync, statfsSync, writeFileSync } from 'node:fs';
 import { setTimeout as wait } from 'node:timers/promises';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -179,7 +179,11 @@ export async function verifyTape({ file, adapter }) {
 export async function runMarket({ file, adapter, clock = Date.now, fetchImpl = fetch, dataKey, dataSecret }) {
   const db = open(file), errors = [];
   try {
-    for (const job of ['discover', 'sample']) {
+    const fs = statfsSync(file);
+    // Leave room for the host and account databases even if retention
+    // monitoring fails. Never silently drop evidence to make space.
+    if (fs.bavail * fs.bsize < Math.min(3072 * MiB, fs.blocks * fs.bsize / 4)) errors.push({ job: 'storage', reason: 'insufficient-free-space' });
+    else for (const job of ['discover', 'sample']) {
       try { await step(db, adapter, job, { clock, fetchImpl, dataKey, dataSecret }); }
       catch (err) { errors.push({ job, reason: err.message }); }
     }
