@@ -164,3 +164,18 @@ test('partial quotes can recover inside the deadline, and pre-registration contr
   assert.equal(state.search.active.validation.length,0);
   assert.equal(state.search.total,10);
 });
+
+test('non-JSON publication bytes survive offline replay and cannot be substituted by JSON',async t=>{
+  const file = mkdtempSync(join(tmpdir(),'publication-'));
+  t.after(()=>rmSync(file,{recursive:true,force:true}));
+  const url = 'https://public.example/data';
+  const adapter = { id:'publication',origins:['https://public.example'],refresh:60000,
+    discover:async ({read}) => ({ value:(await read(url,'bytes')).data.readUInt32LE(0) }),
+    sample:async ({read}) => ({ value:(await read(url)).data.n }),report:({catalog})=>catalog };
+  let n=0;
+  const task = { adapter,file,fetchImpl:async()=>n++ ? Response.json({n:3}) : new Response(Buffer.from([255,0,0,1])) };
+  assert.equal((await runMarket(task)).value,16777471);
+  assert.equal((await verifyTape(task)).pages,2);
+  adapter.discover = async ({read}) => (await read(url)).data;
+  await assert.rejects(verifyTape(task),/source-mismatch/);
+});
