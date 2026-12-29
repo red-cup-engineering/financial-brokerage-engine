@@ -6,6 +6,7 @@
     ".": "./src/engine.mjs",
     "./experiment": "./src/experiment.mjs",
     "./tape": "./src/market-tape.mjs",
+    "./strategy-search": "./src/strategy-search.mjs",
     "./portfolio": "./src/portfolio.mjs",
     "./research": "./src/research.mjs",
     "./sandbox": "./src/sandbox-execution.mjs",

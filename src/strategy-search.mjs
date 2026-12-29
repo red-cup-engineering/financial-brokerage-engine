@@ -1,0 +1,210 @@
+import { digest, fit, unit } from './experiment.mjs';
+
+// Grammar over adapter-supplied, decision-time facts. The same expression
+// is evaluated by the discovery screen and the frozen forward rule.
+const features = {
+  contracts: ['queue imbalance','relative spread','price move','event probability signal'],
+  stocks: ['queue imbalance','relative spread','price move','margin forecast'],
+  crypto: ['queue imbalance','relative spread','price move'],
+  margins: ['sales growth','operating margin','year-over-year change'],
+};
+const mean = a => a.reduce((s,v) => s + v,0) / a.length;
+const terms = ({ i,j,form },x) => {
+  const a = x[i], b = x[j];
+  if (form === 'linear') return [a];
+  if (form === 'curve') return [a,a*a];
+  if (form === 'joint') return [a,b];
+  return [a,b,a*b];
+};
+function* grammar(stream) {
+  const names = features[stream];
+  for (const [n,name] of names.entries()) {
+    const i = n + 1;
+    yield { i, form:'linear', name };
+    yield { i, form:'curve', name:'extremes of ' + name };
+    for (let j = i + 1; j <= names.length; j++) {
+      yield { i,j, form:'joint', name:name + ' plus ' + names[j-1] };
+      yield { i,j, form:'interaction', name:name + ' × ' + names[j-1] };
+    }
+  }
+}
+const vector = (model,x) => [1,...terms(model.rule,x).map((v,i) =>
+  Math.max(-4,Math.min(4,(v-model.center[i])/model.scale[i])))];
+export function estimate(model,x) {
+  const values = vector(model,x);
+  return model.weights.reduce((s,w,i) => s + w * values[i],0);
+}
+function train(rule,data) {
+  const values = data.map(([x]) => terms(rule,x));
+  const center = values[0].map((_,i) => mean(values.map(v => v[i])));
+  const scale = center.map((m,i) => Math.sqrt(mean(values.map(v => (v[i]-m)**2))));
+  if (scale.some(s => !(s > 1e-9))) return null;
+  const model = { rule,center,scale };
+  const rows = data.map(([x,target]) => ({ x:vector(model,x), target, prior:0 }));
+  model.weights = fit(rows,center.length+1);
+  return model;
+}
+
+// Diagnostic only. Rank return forecasts on later discovery groups, reserving
+// the actual delayed fills, absolute costs and cash constraints for forward tests.
+function diagnostic(model,rows,forecast) {
+  const scores = rows.map(([x,y]) => ({ x,y,p:estimate(model,x) }));
+  if (forecast) return mean(scores.map(({ y,p }) => y*y - (y-p)**2));
+  const top = scores.sort((a,b) => b.p-a.p).slice(0,Math.ceil(scores.length/5));
+  const baseline = Math.max(0,mean(scores.map(r => r.y)));
+  return mean(top.map(r => r.y - r.x[2])) - baseline;
+}
+export function propose(stream,groups,recent,trigger) {
+  const forecast = stream === 'margins';
+  const cut = Math.floor(groups.length*2/3);
+  const training = groups.slice(0,cut).flatMap(g => g.rows);
+  const evaluation = groups.slice(cut);
+  const board = [];
+  for (const rule of grammar(stream)) {
+    const model = train(rule,training);
+    if (!model) continue;
+    const scores = evaluation.map(g => diagnostic(model,g.rows,forecast));
+    const score = mean(scores);
+    const worst = Math.min(...scores);
+    const repeated = recent.includes(rule.name);
+    // Following an unstable result, rank by worst period. After a cost
+    // failure prefer models explicitly conditioning on spread.
+    const responsive = trigger === 'costs' ? rule.i === 2 || rule.j === 2 :
+      trigger === 'idle' ? rule.form === 'interaction' || rule.form === 'curve' :
+      trigger === 'unstable' ? rule.form === 'linear' || rule.form === 'joint' : true;
+    board.push({ rule,score,worst,repeated,responsive });
+  }
+  board.sort((a,b) => Number(a.repeated)-Number(b.repeated) || Number(b.responsive)-Number(a.responsive) ||
+    (trigger === 'unstable' ? b.worst-a.worst : b.score-a.score) || b.score-a.score);
+  const first = board[0];
+  if (!first || first.repeated) return null;
+  return { model:train(first.rule,groups.flatMap(g => g.rows)), board,
+    screen:forecast ? 'Reduction in squared error versus zero' : 'Top fifth net return less spread and positive average return',
+    split:groups[cut-1].at, evidence:digest(groups) };
+}
+
+const validation = 24, holdout = 48;
+export const design = Object.freeze({ validation, holdout, block:4, budget:4, minGroups:8,
+  window:12, minLabels:60, minCoverage:0.6, perGroup:64 });
+export function startSearch(stream) {
+  if (!['contracts','stocks','crypto'].includes(stream)) throw Error('unknown-research-stream');
+  return { stream, total:0, labels:0, attempts:0, screened:0, history:[], groups:[],
+    active:null, trigger:'initial', action:'Collecting discovery groups' };
+}
+function learn(search,wave,rows) {
+  const { groups } = search;
+  const n = Math.min(design.perGroup,rows.length);
+  groups.push({ at:wave.at, count:wave.count, missing:wave.missing,
+    rows:Array.from({ length:n },(_,i) => rows[Math.floor(i*rows.length/n)]) });
+  if (groups.length > design.window) groups.shift();
+}
+export function importControls(search,waves,training) {
+  let offset = 0;
+  for (const w of waves) {
+    search.total++;
+    search.labels += w.count;
+    if (training.length) learn(search,w,training.slice(offset,offset+w.count).map(r => [r.x,r.target]));
+    offset += w.count;
+  }
+  if (training.length && training.length !== offset) throw Error('invalid-training-history');
+}
+function coverage(w) { return w.count / Math.max(1,w.count+w.missing); }
+const rationale = {
+  initial:'Rank new rules on the later discovery groups',
+  coverage:'Rebuild the sample after a coverage failure',
+  idle:'Test nonlinear responses after too few fills',
+  costs:'Condition on spread after costs erased the advantage',
+  benchmark:'Replace a rule that failed to beat uniform allocation',
+  unstable:'Prefer simpler rules with stronger worst-period scores',
+  holdout:'Start a new search without fitting to holdout outcomes',
+  review:'Queue the survivor for review and investigate an alternative',
+};
+export function register(search,at,source) {
+  if (search.active) return;
+  const groups = search.groups.filter(g => g.count >= 3 && coverage(g) >= design.minCoverage);
+  const labels = groups.reduce((n,g) => n+g.rows.length,0);
+  if (groups.length < design.minGroups || labels < design.minLabels) {
+    search.action = `Collect fresh discovery evidence · ${groups.length}/8 groups · ${labels} labels (60 minimum)`;
+    return;
+  }
+  const parent = search.history.at(-1);
+  const recent = search.history.slice(-Math.max(1,search.attempts % design.budget)).map(h => h.name);
+  const proposal = propose(search.stream,groups,recent,search.trigger);
+  if (!proposal) {
+    search.action = 'Wait for variation in new discovery data';
+    return;
+  }
+  const number = ++search.attempts;
+  const alpha = 0.05/(number*(number+1));
+  const horizon = Math.max(holdout,design.block*(4+Math.ceil(-Math.log2(alpha))));
+  search.screened += proposal.board.length;
+  const rule = { stream:search.stream, number, parent:parent?.id ?? null, at, source,
+    objective:'One-hour long-only net P&L after stress versus cash and uniform allocation',
+    rationale:rationale[search.trigger], alpha, design:{ ...design, holdout:horizon }, ...proposal };
+  search.active = { id:digest(rule), ...rule, phase:'validation', validation:[], holdout:[] };
+  search.action = 'Test the frozen rule on new quotes';
+}
+export function summarize(waves) {
+  const sum = key => waves.reduce((n,w) => n+w[key],0);
+  return { groups:waves.length, traded:waves.filter(w => w.fills).length,
+    fills:sum('fills'), missed:sum('missed'), missing:sum('missing'),
+    net:sum('net')/unit, stress:sum('stress')/unit, uniform:sum('uniform')/unit };
+}
+function assess(waves,alpha) {
+  const result = summarize(waves);
+  if (waves.some(w => w.selectedGap || coverage(w) < design.minCoverage)) return 'coverage';
+  if (result.traded < waves.length/2) return 'idle';
+  if (result.stress <= 0) return 'costs';
+  if (result.stress <= result.uniform) return 'benchmark';
+  let wins = 0;
+  for (let i=0;i<waves.length;i+=design.block) {
+    const w = summarize(waves.slice(i,i+design.block));
+    if (w.stress > Math.max(0,w.uniform)) wins++;
+  }
+  const blocks = waves.length/design.block;
+  // One-sided fair-sign reference only. Serial dependence can invalidate
+  // that reference. A pass queues review, never trading authority.
+  let mass = 2**-blocks, tail = 0;
+  for (let i=0;i<=blocks;i++) {
+    if (i >= wins) tail += mass;
+    mass *= (blocks-i)/(i+1);
+  }
+  if (alpha ? tail > alpha : wins < 4) return 'unstable';
+  return 'pass';
+}
+export function closeGroup(search,wave,rows,source) {
+  const active = search.active;
+  search.total++;
+  search.labels += wave.count;
+  if (active?.phase !== 'holdout') learn(search,wave,rows);
+  if (active) {
+    if (wave.at <= active.at || wave.at <= (active[active.phase].at(-1)?.at ?? active.validation.at(-1)?.at ?? 0))
+      throw Error('non-forward-observation');
+    const phase = active.phase, sample = active[phase];
+    sample.push(wave);
+    if (sample.length < active.design[phase] && !wave.selectedGap && coverage(wave) >= design.minCoverage) return;
+    const verdict = assess(sample,phase === 'holdout' ? active.alpha : null);
+    if (phase === 'validation' && verdict === 'pass') {
+      active.phase = 'holdout';
+      search.action = 'Keep the rule frozen through the independent holdout';
+      return;
+    }
+    const outcome = verdict === 'coverage' ? 'inconclusive' : verdict === 'pass' ? 'review' : 'rejected';
+    search.history.push({ id:active.id, name:active.model.rule.name, number:active.number,
+      registered:active.at, at:wave.at, phase, outcome, verdict,
+      validation:summarize(active.validation), holdout:summarize(active.holdout) });
+    search.history = search.history.slice(-8);
+    search.trigger = outcome === 'review' ? 'review' : outcome === 'inconclusive' ? 'coverage' :
+      phase === 'holdout' ? 'holdout' : verdict;
+    if (phase === 'holdout' || verdict === 'coverage' || search.attempts % design.budget === 0) search.groups = [];
+    search.active = null;
+  }
+  register(search,wave.at,source);
+}
+export function searchReport(search) {
+  const { active,groups,...report } = search;
+  if (!active) return { ...report, discovery:groups.length };
+  const { board,validation,holdout,...rule } = active;
+  return { ...report, active:{ ...rule, alternatives:board.slice(1,5), winner:board[0],
+    validation:summarize(validation), holdout:{ groups:holdout.length }, goal:active.design[active.phase] } };
+}

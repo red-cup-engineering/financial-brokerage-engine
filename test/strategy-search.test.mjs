@@ -1,0 +1,74 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { closeGroup, startSearch, searchReport, estimate, propose } from '../src/strategy-search.mjs';
+
+const rows = Array.from({ length:16 },(_,i) => {
+  const a = i/8-1;
+  return [[1,a,0.001*(1+i%5),Math.sin(i)/50,Math.cos(i)],0.03*a];
+});
+function close(s,changes={},data=rows) {
+  const at = 100000 + s.total;
+  closeGroup(s,{ at,count:data.length,missing:0,fills:2,missed:0,net:5000,stress:3000,uniform:500,
+    ...changes },data,{ seq:at,previous:'source' });
+}
+function ready(stream='crypto') {
+  const s = startSearch(stream);
+  for (let i=0;i<8;i++) close(s);
+  return s;
+}
+test('reproducible discovery uses only the appropriate signal vocabulary and freezes later predictions', () => {
+  const s = ready();
+  assert.deepEqual(s,ready());
+  assert.equal(s.active.board.length,12);
+  assert.equal(ready('contracts').active.board.length,20);
+  assert.notEqual(ready('stocks').active.id,ready('contracts').active.id);
+  assert.ok(!JSON.stringify(s.active).includes('margin forecast'));
+  assert.ok(!propose('crypto',s.groups.map(g => ({ ...g,rows:rows.map(() => rows[0]) })),[],'initial'));
+  const model = structuredClone(s.active.model);
+  assert.ok(Number.isFinite(estimate(model,rows[0][0])));
+  for (let i=0;i<24;i++) close(s);
+  assert.equal(s.active.phase,'holdout');
+  assert.deepEqual(s.active.model,model);
+  const original = structuredClone(s.groups);
+  close(s,{},rows.map(([x]) => [x,999]));
+  assert.deepEqual(s.groups,original);
+  assert.deepEqual(searchReport(s).active.holdout,{ groups:1 });
+  assert.throws(() => closeGroup(s,{ at:s.active.at },[],{}),/non-forward/);
+});
+test('failures drive different successors, with a finite budget before fresh discovery', () => {
+  const s = ready();
+  for (const [trigger,change] of [['costs',{stress:-1}],['idle',{fills:0}],['benchmark',{uniform:6000}],['unstable',{}]]) {
+    const parent = s.active;
+    for (let i=0;i<24;i++) close(s,trigger === 'unstable' && i<12 ? {stress:-1} : change);
+    assert.equal(s.trigger,trigger);
+    assert.equal(s.history.at(-1).outcome,'rejected');
+    if (s.active) {
+      assert.equal(s.active.parent,parent.id);
+      assert.notEqual(s.active.model.rule.name,parent.model.rule.name);
+      assert.equal(s.active.validation.length,0);
+      if (trigger === 'costs') assert.match(s.active.model.rule.name,/spread/);
+      if (trigger === 'idle') assert.match(s.active.model.rule.form,/interaction|curve/);
+    }
+  }
+  assert.equal(s.active,null);
+  for (let i=0;i<8;i++) close(s);
+  assert.equal(s.active.number,5);
+});
+test('feed failures trigger recovery, a failed holdout is retired and a survivor only reaches review', () => {
+  for (const failure of [{ missing:20 },{selectedGap:true}]) {
+    const s = ready();
+    close(s,failure);
+    assert.equal(s.history[0].outcome,'inconclusive');
+    assert.equal(s.groups.length,0);
+  }
+  for (const pass of [true,false]) {
+    const s = ready();
+    for (let i=0;i<24;i++) close(s);
+    for (let i=0;i<48;i++) close(s,pass ? {} : {stress:-1});
+    assert.equal(s.active,null);
+    assert.equal(s.history[0].outcome,pass ? 'review' : 'rejected');
+    assert.equal(s.groups.length,0);
+    for (let i=0;i<8;i++) close(s);
+    assert.equal(s.active.parent,s.history[0].id);
+  }
+});
