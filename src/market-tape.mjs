@@ -103,7 +103,19 @@ async function step(db, adapter, job, ctx) {
   check(at >= prev.time, 'clock-regressed');
   if (job === 'discover' && prev.catalog && at - prev.discovery < adapter.refresh) return;
   if (job === 'sample' && prev.state && at - prev.sample < 240000) return;
-  const read = capture(adapter, ctx, pages, clock, db, fetchImpl);
+  const request = capture(adapter, ctx, pages, clock, db, fetchImpl);
+  async function read(value) {
+    const url = resource(adapter, value);
+    const sent = clock(), n = pages.length;
+    try { return await request(url); }
+    catch (error) {
+      // Optional leads may be rejected without losing the remaining panel.
+      // Persist the failed read so offline verification cannot consume a
+      // different successful response in its place.
+      if (pages.length === n) pages.push({ url: url.href, sent, at: clock(), failed: true });
+      throw error;
+    }
+  }
   try {
     const params = inputs(db, prev, at, read);
     const feeds = { equities: Boolean(ctx.dataKey && ctx.dataSecret) };
@@ -139,16 +151,21 @@ export async function verifyTape({ file, adapter }) {
     for (const row of db.prepare('SELECT * FROM tape ORDER BY seq').iterate()) {
       const r = parse(row, adapter.id);
       check(r.previous === prev.id && r.seq === prev.seq + 1 && r.at >= prev.time && r.time >= r.at, 'chain-break');
-      let i = 0, last = r.at;
+      let i = 0, last = r.at, bad = false;
       const read = async value => {
         const p = r.pages[i++];
-        check(p && resource(adapter, value).href === p.url && p.sent >= last && p.at >= p.sent && p.at <= r.time, 'source-mismatch');
+        if (!p || resource(adapter, value).href !== p.url || p.sent < last || p.at < p.sent || p.at > r.time) {
+          bad = true;
+          throw Error('source-mismatch');
+        }
         last = p.at;
-        return { data: load(db, p.id), at: p.at, id: p.id };
+        if (p.failed) throw Error('provider-failure');
+        try { return { data: load(db, p.id), at: p.at, id: p.id }; }
+        catch (err) { bad = true; throw err; }
       };
       const result = await adapter[r.job]({ ...inputs(db, prev, r.at, read), feeds: r.feeds });
       const scan = r.job === 'discover', output = scan ? r.catalog : r.state;
-      check(i === r.pages.length && hash(encode(result)) === output &&
+      check(!bad && i === r.pages.length && hash(encode(result)) === output &&
         (scan ? r.state === prev.state && r.discovery === r.time && r.sample === prev.sample :
           r.catalog === prev.catalog && r.sample === r.time && r.discovery === prev.discovery), 'replay-disagrees');
       load(db, output);

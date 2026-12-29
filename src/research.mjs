@@ -51,7 +51,7 @@ async function capture(response, remaining) {
   return Buffer.concat(chunks);
 }
 
-export async function researchTick({ file, scope, adapter, secret, clock = Date.now, current = async () => {},
+export async function researchTick({ file, scope, adapter, secret, universe, clock = Date.now, current = async () => {},
   fetchImpl = fetch, cadence = 300000 }) {
   const { spec } = adapter;
   const stream = streamId(scope, spec);
@@ -93,7 +93,7 @@ export async function researchTick({ file, scope, adapter, secret, clock = Date.
     }
     let frame, state, failure;
     try {
-      frame = await adapter.collect({ read, startedAt, pending: structuredClone(before.state.pending),
+      frame = await adapter.collect({ read, startedAt, universe, pending: structuredClone(before.state.pending),
         lastGroup: before.state.lastGroup, environment: secret?.environment });
       frame = JSON.parse(JSON.stringify(frame));
     } catch {
@@ -110,7 +110,7 @@ export async function researchTick({ file, scope, adapter, secret, clock = Date.
       state = advance(before.state, spec, frame, at);
     }
     const record = JSON.stringify({ stream, seq: before.seq + 1, previous: before.id,
-      startedAt, at, pages, frame, failure, decision: state.decision, after: digest(state) });
+      startedAt, at, pages, universe, frame, failure, decision: state.decision, after: digest(state) });
     const id = sha(record);
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -141,8 +141,7 @@ export function researchReport({ file, scope, adapter: { spec } }) {
       return { at, sources: pages.length, symbol: frame.quote?.symbol ?? frame.result?.symbol,
         bid: frame.quote?.bid, ask: frame.quote?.ask, reason: decision ?? frame.skip ?? failure ?? null };
     });
-    const latest = recent.length ? JSON.parse(recent[0].record).frame : null;
-    return { ...summary(state, spec), seq, id, ticks, issuers: latest?.issuers };
+    return { ...summary(state, spec), seq, id, ticks };
   } finally { db.close(); }
 }
 
@@ -164,7 +163,7 @@ export async function verifyResearch({ file, scope, adapter, environment }) {
         return { ...p, bytes };
       });
       if (!event.failure) {
-        const frame = await adapter.collect({ startedAt: event.startedAt, pending: structuredClone(state.pending),
+        const frame = await adapter.collect({ startedAt: event.startedAt, universe: event.universe, pending: structuredClone(state.pending),
           environment, lastGroup: state.lastGroup, read: async url => {
             const p = responses.shift();
             check(p?.url === new URL(url).href, 'request-mismatch');
