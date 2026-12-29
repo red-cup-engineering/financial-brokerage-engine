@@ -230,6 +230,18 @@ export function advance(previous, spec, frame, at) {
     const active = (proceeds - exitFee - cost) / scale - benchmark;
     const friction = (ticket.entry.ask - ticket.entry.bid + ticket.entry.fee + exitFee) / scale;
     const target = binary ? proceeds / unit : active;
+    if (ticket.reference != null) {
+      const c = state.reference;
+      c.n++;
+      c.square += (ticket.reference-target)**2;
+      c.marketSquare += (ticket.prior-target)**2;
+      if (ticket.referenceOrder) {
+        if (ticket.entry.ask <= ticket.limit && ticket.entry.fee <= ticket.fee) {
+          c.fills++;
+          c.net += proceeds-cost;
+        } else c.missed++;
+      }
+    }
     state.rows.push({ ...ticket, target, benchmark, active, friction, closedAt: at, proceeds, exitFee });
     state.pending = null;
     score(state);
@@ -253,6 +265,13 @@ export function advance(previous, spec, frame, at) {
   const ticketData = { id, phase:state.phase, uncertainty:state.uncertainty ?? null,
     quoteTime:quote.time,capacity:Math.floor(quote.askSize), security:frame.security ?? null, symbol: quote.symbol, group, at, exitAt, prediction, prior, x, edge, coefficients,
     trade, limit: quote.ask, fee: quote.fee, rule: frame.rule ?? null };
+  if (binary && spec.reference) {
+    check(Number.isFinite(frame.reference) && frame.reference >= 0 && frame.reference <= 1,'missing-reference');
+    state.reference ??= { n:0,square:0,marketSquare:0,fills:0,missed:0,net:0 };
+    ticketData.reference = frame.reference;
+    ticketData.referenceOrder = frame.reference-(quote.ask+quote.fee)/unit > spec.minimumEdge &&
+      state.reference.net > -protocol.lossLimit;
+  }
   if (trade) post(state, { type: 'reserve', id, account: protocol.account, authority: protocol.version,
     quoteAt: quote.time, symbol: quote.symbol, quantity: 1, side: 'buy', limit: quote.ask, fee: quote.fee });
   state.pending = ticketData;
@@ -271,6 +290,16 @@ export function summary(state, spec) {
     withheld, deficiencies:prior ? ['Previous trial · '+prior.verdict] : [],
     assessment:state.action, stage:state.phase[0].toUpperCase()+state.phase.slice(1),
     symbol: last?.symbol ?? null, prediction: last?.prediction ?? null, forecastUnit: spec.forecastUnit,
+    reference:state.reference && !withheld ? {
+      p:state.pending?.reference,midpoint:state.pending?.prior,n:state.reference.n,
+      brier:state.reference.n ? state.reference.square/state.reference.n : null,
+      marketBrier:state.reference.n ? state.reference.marketSquare/state.reference.n : null,
+      net:state.reference.net/unit,fills:state.reference.fills,missed:state.reference.missed,
+      action:!state.pending ? 'Awaiting next event' : !state.pending.referenceOrder ? 'Hold cash' :
+        !state.pending.entry ? 'Check limit next tick' :
+        state.pending.entry.ask <= state.pending.limit && state.pending.entry.fee <= state.pending.fee ?
+          'Virtual position to settlement' : 'Limit missed'
+    } : undefined,
     benchmark: spec.benchmark, count:state.completed, training: protocol.training, gaps: state.gaps, halted: state.book.halted,
     validation:validation ?? null, holdout:holdout ?? null,
     pnl: withheld ? null : state.book.pnl / unit, fees: withheld ? null : state.book.fees / unit,
