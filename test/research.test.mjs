@@ -193,3 +193,17 @@ test('demo authorization can be revoked at the dispatch boundary and never permi
   assert.equal(writes, 0);
   assert.equal(sandboxReport(args).count, 0);
 });
+
+test('four of ten filled, cancelled remainder and corrected receipt settle once', () => {
+  const initial = transition(openBooks(2000),{ ...reserve, quantity:10 },policy);
+  const fill = { type:'fill', id:'receipt', orderId:'buy', at:11, quantity:4, price:95, fee:5 };
+  const partial = transition(initial,fill);
+  assert.equal(transition(partial,fill).orders.buy.remaining,6);
+  const closed = transition(transition(partial,{ type:'cancelled', orderId:'buy', id:'cancel', at:12 }),
+    { type:'settlement', id:'paid', at:13, symbol:'A', price:100 });
+  const correction = { type:'fee-correction', id:'revision', fillId:'receipt', previous:'receipt', at:14, fee:3 };
+  const corrected = transition(closed,correction);
+  assert.equal(transition(corrected,correction).cash,2017);
+  assert.equal(corrected.fees,3);
+  assert.throws(() => transition(corrected,{ ...correction,id:'late' }),/unresolved/);
+});

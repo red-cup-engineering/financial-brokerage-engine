@@ -14,7 +14,18 @@ function open(file,scope,codec) {
   const log = journal(file,'sandbox-order',scope);
   const pointer = log.current(), orders = new Map();
   try {
-    for (const row of log.chronological(pointer)) {
+    // Bound normal recovery by one checkpoint interval. Older completed
+    // requests need only identity and realized balances for duplicate checks.
+    const tail = [];
+    for (const row of log.newest(pointer)) {
+      tail.push(row);
+      if (!row.checkpoint) continue;
+      const compact = JSON.parse(codec.open(readBlob(file,row.checkpoint).toString(), row.client + ':checkpoint'));
+      guard(compact.seq === row.seq && compact.previous === row.previous,'checkpoint-mismatch');
+      for (const prior of compact.orders) orders.set(prior.client,prior);
+      break;
+    }
+    for (const row of tail.reverse()) {
       const body = readBlob(file,row.body).toString();
       const order = JSON.parse(codec.open(body,row.client));
       guard(order.client === row.client && order.book,'unbound-journal');
@@ -33,6 +44,14 @@ function persist(store,old,order) {
   } else guard(previous === old && old.client === order.client,'concurrent-transition');
   const body = store.codec.seal(JSON.stringify(order),order.client);
   const fields = { client:order.client,body:saveBlob(store.log.root,Buffer.from(body)) };
+  if ((store.pointer.seq + 1) % 64 === 0) {
+    const orders = load(store).filter(o => o.client !== order.client).map(o => {
+      guard(o.verified && !o.book.halted,'unresolved-checkpoint');
+      return { client:o.client, ticket:o.ticket, verified:true, book:{ pnl:o.book.pnl, cash:o.book.cash } };
+    });
+    const body = JSON.stringify({ seq:store.pointer.seq+1, previous:store.pointer.id, orders });
+    fields.checkpoint = saveBlob(store.log.root,Buffer.from(store.codec.seal(body,order.client + ':checkpoint')));
+  }
   store.pointer = store.log.append(store.pointer,fields,'concurrent-transition');
   store.orders.set(order.client,order);
   return order;
@@ -50,6 +69,10 @@ function totals(orders) {
     halted: last?.book.halted ?? null,
     reconciliation: !last ? 'No orders' : last.book.halted ? 'Halted' : last.verified ? 'Matched' :
       finished.includes(last.status) ? 'Awaiting broker balance' : 'Outstanding',
+    unresolved:Boolean(last && (!last.verified || last.book.halted)),
+    request:last?.request ?? null, quantity:last?.book.holdings[last.symbol]?.quantity ?? 0,
+    reserved:last?.book.orders[last.request]?.remaining ?? 0,
+    reviewAt:last?.reviewAt ?? (last ? last.updated + 1800000 : null), nextLookup:last?.nextLookup ?? null,
     symbol: last?.symbol ?? null, status: last?.status ?? 'idle', updated: last?.updated ?? null };
 }
 export function sandboxReport({ file, scope, codec }) {
@@ -60,7 +83,7 @@ export function sandboxReport({ file, scope, codec }) {
 // The GUI supplies a revocable opt-in, never a symbol, side, size, host
 // or price. Only the worker can pass the latest replayed experiment here.
 // A crash at any point after reserving leaves an unknown order to look up.
-export async function runSandbox({ file, scope, venue, environment, clock, current, ticket, port, codec, statement }) {
+export async function runSandbox({ file, scope, venue, environment, clock, current, ticket, port, codec, statement, allowExit = true, scheduled = false }) {
   guard(allowed.has(venue + ':' + environment) && port.environment === environment, 'sandbox-only');
   await current();
   const store = open(file,scope,codec);
@@ -72,6 +95,12 @@ export async function runSandbox({ file, scope, venue, environment, clock, curre
   async function resolveAttempt() {
     const selling = currentOrder.status === 'exit-unknown';
     await current();
+    if (scheduled && currentOrder.nextLookup > clock()) return;
+    if (scheduled) {
+      const misses = (currentOrder.misses ?? 0) + 1;
+      update({ misses, reviewAt:currentOrder.reviewAt ?? currentOrder.updated + 1800000,
+        nextLookup:clock() + Math.min(900000, 30000 * 2 ** Math.min(5,misses)) });
+    }
     const receipt = await port.lookup(currentOrder);
     if (!receipt) return;
     guard(receipt.client === currentOrder.request && receipt.symbol === currentOrder.symbol &&
@@ -127,6 +156,7 @@ export async function runSandbox({ file, scope, venue, environment, clock, curre
             price: result, at: clock() }) });
         }
       } else {
+        if (!allowExit) return totals(load(store));
         const exit = await port.preflight(currentOrder, 'sell');
         if (!exit) return totals(load(store));
         guard(priceOk(exit.price) && exit.at <= clock() && clock() - exit.at < clockLimit, 'stale-exit');
@@ -134,7 +164,7 @@ export async function runSandbox({ file, scope, venue, environment, clock, curre
         await current();
         const request = digest([currentOrder.client, attempt]).slice(0, 40);
         const book = reserve(currentOrder.book, scope, currentOrder.symbol, request, 'sell', exit.price, 0, exit.at, clock());
-        update({ status: 'exit-unknown', limit: exit.price, attempt, request, book });
+        update({ status: 'exit-unknown', misses:0, nextLookup:null, reviewAt:clock()+1800000, limit: exit.price, attempt, request, book });
         await submitOnce();
       }
     }

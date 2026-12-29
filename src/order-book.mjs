@@ -29,6 +29,18 @@ export function transition(previous, event, policy) {
     check(Number.isSafeInteger(event.amount), 'invalid-transfer');
     book.cash += event.amount;
     book.contributions += event.amount;
+  } else if (type === 'fee-correction') {
+    // Replace one assessed fee by reference, without replaying a trade.
+    const fill = JSON.parse(book.movements[event.fillId] ?? 'null');
+    check(fill?.type === 'fill' && at >= fill.at && natural(fee),'unbound-correction');
+    const source = book.orders[fill.orderId];
+    const prior = book.corrections?.[event.fillId] ?? { id:fill.id, fee:fill.fee ?? 0 };
+    check(event.previous === prior.id && !book.holdings[source.symbol], 'unresolved-correction');
+    const delta = fee - prior.fee;
+    book.cash -= delta;
+    book.pnl -= delta;
+    book.fees += delta;
+    (book.corrections ??= {})[event.fillId] = { id,fee };
   } else if (type === 'reserve') {
     check(!book.halted && policy?.enabled && policy.version === event.authority &&
       policy.account === event.account && identifier(event.account) && at < policy.expiresAt &&
