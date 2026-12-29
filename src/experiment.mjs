@@ -18,7 +18,7 @@ function dot(a, b) { return a.reduce((sum, v, i) => sum + v * b[i], 0); }
 
 // Ridge regression on residuals from the declared prior. Once trained, the
 // fit stays frozen for validation and holdout. Outcomes enter only on close.
-function fit(rows, width) {
+export function fit(rows, width) {
   const matrix = Array.from({ length: width }, (_, i) => Array.from({ length: width + 1 }, (_, j) =>
     rows.reduce((sum, row) => sum + row.x[i] * (j === width ? row.target - row.prior : row.x[j]),
       i === j ? protocol.ridge : 0)));

@@ -5,6 +5,8 @@
   "exports": {
     ".": "./src/engine.mjs",
     "./experiment": "./src/experiment.mjs",
+    "./tape": "./src/market-tape.mjs",
+    "./portfolio": "./src/portfolio.mjs",
     "./research": "./src/research.mjs",
     "./sandbox": "./src/sandbox-execution.mjs",
     "./orders": "./src/order-book.mjs",
