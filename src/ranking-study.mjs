@@ -1,15 +1,24 @@
 import { digest } from './experiment.mjs';
-import { propose, estimate } from './strategy-search.mjs';
+import { propose, estimate, shortlist } from './strategy-search.mjs';
 
 // Prices and fees are integers in the same units. Returns and weights
 // are estimates. A rank is a simulated choice, never an order forecast.
 const mean = a => a.reduce((sum,n)=>sum+n,0)/a.length;
 const mid = q => (q.bid+q.ask)/2;
 const day = 86400000;
+const dailyPlan={ lag:2, maxStep:5*day, cost:0.002, extra:0.002 };
 const plans = {
-  daily:{ lag:2, maxStep:5*day, cost:0.002, extra:0.002 },
+  daily:dailyPlan, issuers:dailyPlan,
   books:{ lag:1, maxStep:12*60000, cost:0, extra:10000 }
 };
+
+function allocation(stream,multiple=1) {
+  const plan=plans[stream];
+  return { multiple,limit:plan===dailyPlan ? 10 : 5,
+    // x[4] is YES midpoint in dollars. x[2] is spread over midpoint.
+    stress:plan===dailyPlan ? ()=>plan.extra :
+      x=>plan.extra/(Math.round(x[4]*1000000*(1+x[2]/2))+30000) };
+}
 
 export function startRanking(stream) {
   if (!Object.hasOwn(plans,stream)) throw Error('unknown-ranking-study');
@@ -20,7 +29,7 @@ export function startRanking(stream) {
 // A version 7 tape must reproduce its original presentation of interrupted
 // intervals. Upgrade a running study without altering any frozen decision.
 export function upgradeRanking(s) {
-  if (s.version===2) return;
+  if (s.version>=2) return;
   s.version=2;
   s.hold=1;
   for (const row of s.active?.results ?? []) {
@@ -36,17 +45,19 @@ export function upgradeRanking(s) {
 function launch(s,frame) {
   if (s.active || s.training.length<6) return;
   const prior = s.history.at(-1);
-  const choice = propose(s.stream,s.training,s.history.slice(-4).map(h=>h.name),s.trigger);
+  const choice = propose(s.stream,s.training,s.history.slice(-4).map(h=>h.name),s.trigger,
+    s.version>=3 ? allocation(s.stream) : undefined);
   if (!choice) return;
   const { model,board,evidence,split } = choice;
   const number = ++s.attempts;
   s.screened+=board.length;
   const identity=[s.version,s.stream,number,frame.id,evidence,model];
   if (s.version>=2) identity.push(s.hold);
+  if (choice.multiple) identity.push(choice.multiple);
   const id=digest(identity);
-  s.active={ id,number,...(s.version>=2 && {hold:s.hold}),parent:prior?.id ?? null,trigger:s.trigger,model,registered:frame.at,
+  s.active={ id,number,...(choice.multiple && {multiple:choice.multiple}),...(s.version>=2 && {hold:s.hold}),parent:prior?.id ?? null,trigger:s.trigger,model,registered:frame.at,
     source:frame.id,received:frame.received,evidence,split,phase:'validation',results:[],
-    alternatives:board.slice(0,4).map(({rule,score})=>({ name:rule.name,score })) };
+    alternatives:board.slice(0,4).map(({rule,score,multiple})=>({ name:rule.name,score,...(multiple && {multiple}) })) };
 }
 
 function assess(s,result) {
@@ -59,7 +70,12 @@ function assess(s,result) {
     control:mean(rows.map(r=>r.control)),wins:rows.filter(r=>r.stress>Math.max(0,r.control)).length,
     missing:rows.reduce((n,r)=>n+r.missing,0),prospective:rows.filter(r=>r.forward).length };
   if (s.version>=2) score.attempted=rows.filter(r=>r.attempted).length;
-  const verdict = score.missing ? 'coverage' : score.stress<=0 ? 'costs' :
+  if (trial.multiple) {
+    score.invested=rows.reduce((n,r)=>n+r.pair.invested,0);
+    score.slots=rows.reduce((n,r)=>n+r.pair.slots,0);
+    score.forcedStress=score.missing ? null : mean(rows.map(r=>r.pair.forcedStress));
+  }
+  const verdict = score.missing ? 'coverage' : score.invested===0 ? 'idle' : score.stress<=0 ? 'costs' :
     score.stress<=score.control ? 'benchmark' : score.wins<4 ? 'unstable' : 'pass';
   if (verdict==='pass' && trial.phase==='validation') {
     trial.validation=score;
@@ -69,13 +85,14 @@ function assess(s,result) {
   }
   const { id,number,registered,phase,validation }=trial;
   s.history.push({ id,number,name:trial.model.rule.name,registered,at:result.at,phase,validation,score,verdict,
-    ...(s.version>=2 && {hold:s.hold}) });
+    ...(s.version>=2 && {hold:s.hold}),...(trial.multiple && {multiple:trial.multiple}) });
   s.history=s.history.slice(-8);
   s.trigger=verdict==='pass' ? 'replicate' : verdict;
   s.active=null;
   // Repeated cost failures test whether the edge needs longer to develop.
   // Rebuild controls. Returns over a prior horizon cannot train this one.
-  if (s.version>=2 && verdict==='costs' && s.history.at(-2)?.verdict==='costs' &&
+  const unproductive=v=>v==='costs' || (s.version>=3 && v==='idle');
+  if (s.version>=2 && unproductive(verdict) && unproductive(s.history.at(-2)?.verdict) &&
       (s.history.at(-2).hold ?? 1)===s.hold) {
     s.hold=s.hold===1 ? 3 : s.hold===3 ? 6 : 1;
     s.training=[];
@@ -84,7 +101,7 @@ function assess(s,result) {
 }
 
 function finish(s,frame,quotes,plan) {
-  const p=s.pending, daily=s.stream==='daily', examples=[], selected=[], control=[];
+  const p=s.pending, daily=plans[s.stream]===dailyPlan, examples=[], selected=[], control=[];
   let missing=0;
   for (const row of p.rows) {
     const exit=quotes.get(row.key);
@@ -96,8 +113,9 @@ function finish(s,frame,quotes,plan) {
     }
     const net=ratio-1-plan.cost;
     control.push(net);
-    examples.push([row.x,net]);
-    if (row.pick) selected.push([net,net-(daily ? plan.extra : plan.extra/row.entry)]);
+    const stress=daily ? plan.extra : plan.extra/row.entry;
+    examples.push(s.version>=3 ? [row.x,net,stress] : [row.x,net]);
+    if (row.pick) selected.push([net,net-stress,row.invest]);
   }
   const gap=control.length < Math.max(12,p.rows.length*0.85);
   if (gap || missing) s.gaps++;
@@ -118,6 +136,23 @@ function finish(s,frame,quotes,plan) {
       result.attempted=p.attempted ?? p.forward;
       result.forward=Boolean(p.forward && !result.missing && p.entryAt>p.received && !frame.historical);
     }
+    if (p.slots) {
+      const pair={ slots:p.slots.length,invested:p.slots.filter(r=>r.invest).length,
+        forcedNet:result.net,forcedStress:result.stress,
+        net:result.missing ? null : mean(selected.map(([net,,invest])=>invest ? net : 0)),
+        stress:result.missing ? null : mean(selected.map(([,stress,invest])=>invest ? stress : 0)) };
+      result.pair=pair;
+      const totals=s.comparison ??= { complete:0,incomplete:0,slots:0,invested:0,stress:0,forcedStress:0 };
+      if (result.missing) totals.incomplete++;
+      else {
+        totals.complete++;
+        for (const key of ['slots','invested','stress','forcedStress']) totals[key]+=pair[key];
+      }
+      if (s.active.multiple) {
+        result.net=pair.net;
+        result.stress=pair.stress;
+      }
+    }
     s.last={ ...result,trial:s.active.id,symbols:p.picks };
     assess(s,result);
   }
@@ -131,7 +166,8 @@ function finish(s,frame,quotes,plan) {
  */
 export function rankFrame(s,frame,version=2) {
   if (version>=2) upgradeRanking(s);
-  const plan=plans[s.stream],daily=s.stream==='daily';
+  if (version>=3) s.version=3;
+  const plan=plans[s.stream],daily=plans[s.stream]===dailyPlan;
   if (!Number.isSafeInteger(frame.at) || !Number.isSafeInteger(frame.received) ||
       frame.at>frame.received || !frame.id) throw Error('invalid-ranking-frame');
   if (s.at>=frame.at) return;
@@ -175,6 +211,7 @@ export function rankFrame(s,frame,version=2) {
   launch(s,frame);
   const rows=[];
   for (const q of quotes.values()) {
+    if (q.exitOnly) continue;
     const price=mid(q), before=previous.get(q.key);
     if (!before || (daily && (price<500 || Math.abs(price/before-1)>0.30))) continue;
     const move=price/before-1;
@@ -182,37 +219,59 @@ export function rankFrame(s,frame,version=2) {
       move,daily ? Math.log(price) : price/1000000];
     rows.push({ key:q.key,symbol:q.symbol,price,x });
   }
-  if (daily) {
+  if (s.stream==='daily') {
     rows.sort((a,b)=>b.x[1]-a.x[1] || a.key.localeCompare(b.key));
     rows.length=Math.min(500,rows.length);
   }
   if (rows.length<16) return;
   const picks=[];
+  let slots;
   if (s.active) {
     const model=s.active.model;
-    const ranked=rows.map(r=>({ r,value:estimate(model,r.x) }))
-      .sort((a,b)=>b.value-a.value || a.r.key.localeCompare(b.r.key));
-    for(const {r} of ranked.slice(0,Math.min(daily ? 10 : 5,Math.ceil(rows.length/5)))) {
-      r.pick=true;
-      picks.push(r.symbol);
+    if (s.version>=3) {
+      const policy=allocation(s.stream,s.active.multiple);
+      slots=shortlist(model,rows.map(r=>({key:r.key,x:r.x,r})),policy)
+        .map(({r,value,hurdle,invest})=>{
+          r.pick=true;
+          r.invest=invest;
+          picks.push(r.symbol);
+          return { symbol:r.symbol,value,hurdle,invest };
+        });
+    } else {
+      const ranked=rows.map(r=>({ r,value:estimate(model,r.x) }))
+        .sort((a,b)=>b.value-a.value || a.r.key.localeCompare(b.r.key));
+      for(const {r} of ranked.slice(0,Math.min(daily ? 10 : 5,Math.ceil(rows.length/5)))) {
+        r.pick=true;
+        picks.push(r.symbol);
+      }
     }
   }
-  s.pending={ at:frame.at,received:frame.received,step:0,...(s.version>=2 && {attempted:!frame.historical}),forward:!frame.historical,rows,picks };
+  s.pending={ at:frame.at,received:frame.received,step:0,...(s.version>=2 && {attempted:!frame.historical}),forward:!frame.historical,rows,picks,...(slots && {slots}) };
+}
+
+// Return aggregate historical evidence only. The running study never
+// inherits a registration, position or forward result from this replay.
+export function historicalComparison(s) {
+  const { complete=0,incomplete=0,invested=0,slots=0,stress,forcedStress }=s.comparison ?? {};
+  return { observations:s.observations,screened:s.screened,trials:s.attempts,complete,incomplete,
+    invested,slots,stress:complete ? stress/complete : null,forcedStress:complete ? forcedStress/complete : null };
 }
 
 export function rankingReport(s) {
   if (!s) return;
-  const { active,pending,previous,training,last,...report }=s;
+  const { active,pending,previous,training,last,comparison,...report }=s;
   const step=pending?.step;
   const next=step==null ? 'Wait for comparable prices' : step<plans[s.stream].lag ?
     'Check later entry prices' : step+1<plans[s.stream].lag+(s.hold ?? 1) ?
     'Track holdings until the scheduled exit' : 'Measure exit against cash and the full panel';
   return { ...report,training:training.length,next,
-    method:s.stream==='daily' ? 'Daily stock marks' : 'Short interval YES books',
+    method:s.stream==='issuers' ? 'SEC forecasts and daily stock valuations' : s.stream==='daily' ? 'Daily stock marks' : 'Short interval YES books',
     active:active && { ...active,results:undefined,progress:active.results.length,
       attemptsForward:active.results.filter(r=>r.attempted ?? r.forward).length,
       completedForward:active.results.filter(r=>r.forward && !r.missing).length },
-    pending:pending && { at:pending.at,count:pending.rows.length,step,
-      selected:pending.picks.length,examples:pending.picks.slice(0,6) },
+    pending:pending && { at:pending.at,...(s.version>=3 && {received:pending.received}),count:pending.rows.length,step,
+      selected:active?.multiple ? pending.slots.filter(r=>r.invest).length : pending.picks.length,
+      examples:(active?.multiple ? pending.slots.filter(r=>r.invest).map(r=>r.symbol) : pending.picks).slice(0,6),
+      ...(pending.slots && { slots:pending.slots }) },
     last:last && { ...last,symbols:last.symbols.slice(0,6) } };
 }

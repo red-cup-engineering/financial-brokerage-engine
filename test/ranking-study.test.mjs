@@ -52,3 +52,84 @@ for (const stream of ['daily','books']) {
     assert.equal(s.training.length,0);
   });
 }
+
+for (const stream of ['daily','books','issuers']) {
+  const daily=stream!=='books',tick=daily ? 86400000 : 300000;
+  const frame=i=>({ at:i*tick,received:i*tick+1,id:String(i),
+    rows:Array.from({length:20},(_,j)=>{
+      const price=daily ? 10000 : 400000;
+      return { symbol:'S'+j,key:'key'+j,feature:j<2 ? 1 : -1,
+        bid:price,ask:price+(daily ? 0 : 10000),fee:daily ? 0 : 30000 };
+    }) });
+  function frozen() {
+    const s=startRanking(stream);
+    rankFrame(s,frame(1),3);
+    s.active={ id:'hand',phase:'validation',number:1,multiple:1,results:[],
+      model:{ rule:{ name:'test',i:1,form:'linear' },center:[0],scale:[1],weights:[0,0.05] } };
+    rankFrame(s,frame(2),3);
+    return s;
+  }
+  test(stream+' keeps rejected slots in cash and scores the whole basket at delayed prices',()=>{
+    let s=frozen();
+    assert.equal(rankingReport(s).pending.selected,2);
+    const slots=structuredClone(s.pending.slots);
+    assert.deepEqual(slots.map(r=>r.invest),[true,true,false,false]);
+    assert.equal(slots[0].hurdle,daily ? 0.002 : 10000/440000);
+    const end=daily ? 5 : 4;
+    for (let i=3;i<=end;i++) {
+      const f=frame(i);
+      if (i===end) for (const q of f.rows.slice(0,2)) q.bid=q.ask=daily ? 11000 : 510000;
+      s=JSON.parse(JSON.stringify(s));
+      assert.deepEqual(s.pending.slots,slots);
+      rankFrame(s,f,3);
+    }
+    const pair=s.last.pair;
+    assert.ok(s.last.forward);
+    const traded=daily ? 0.098 : 40000/440000;
+    const rejected=daily ? -0.002 : -70000/440000;
+    assert.ok(Math.abs(s.last.net-traded/2)<1e-10);
+    assert.ok(Math.abs(pair.forcedNet-(traded+rejected)/2)<1e-10);
+    assert.ok(Math.abs(s.last.stress-(traded-slots[0].hurdle)/2)<1e-10);
+    assert.equal(pair.invested,2);
+    assert.equal(pair.slots,4);
+  });
+  test(stream+' missing a rejected name invalidates the comparison',()=>{
+    const s=frozen(),f=frame(3);
+    const rejected=s.pending.slots.find(r=>!r.invest);
+    f.rows=f.rows.filter(q=>q.symbol!==rejected.symbol);
+    rankFrame(s,f,3);
+    for(let i=4;i<=(daily ? 5 : 4);i++) rankFrame(s,frame(i),3);
+    assert.equal(s.last.pair.forcedStress,null);
+    assert.equal(s.last.pair.stress,null);
+    assert.equal(s.last.forward,false);
+    assert.equal(s.history[0].verdict,'coverage');
+  });
+  test(stream+' replaces idle strategies and changes horizon after two idle trials',()=>{
+    const s=startRanking(stream);
+    for(let i=1;i<100 && s.history.length<2;i++) {
+      const f=frame(i);
+      f.rows.forEach((q,j)=>{q.bid+=100*j;q.ask+=100*j;});
+      rankFrame(s,f,3);
+    }
+    assert.deepEqual(s.history.map(h=>h.verdict),['idle','idle']);
+    assert.notEqual(s.history[0].name,s.history[1].name);
+    assert.equal(s.history[0].score.stress,0);
+    assert.ok(s.history[0].score.forcedStress<0);
+    assert.equal(s.hold,3);
+    assert.equal(s.training.length,0);
+  });
+  if (stream!=='issuers') test(stream+' honors the old trial and sealed selection across the upgrade',()=>{
+    const s=startRanking(stream);
+    let i=0;
+    while(!s.active && i<40) rankFrame(s,frame(++i),2);
+    const trial=structuredClone(s.active), picks=s.pending.picks;
+    assert.ok(picks.length);
+    while(!s.last && i<50) rankFrame(s,frame(++i),3);
+    assert.deepEqual(s.last.symbols,picks);
+    assert.equal(s.last.pair,undefined);
+    assert.deepEqual(s.active.model,trial.model);
+    while(!s.last.pair && i<60) rankFrame(s,frame(++i),3);
+    assert.equal(s.last.net,s.last.pair.forcedNet);
+    assert.equal(s.last.pair.net,0);
+  });
+}

@@ -4,6 +4,7 @@ import { digest, fit, unit } from './experiment.mjs';
 // Grammar over adapter-supplied, decision-time facts. The same expression
 // is evaluated by the discovery screen and the frozen forward rule.
 const features = {
+  issuers: ['SEC margin forecast','absolute daily move','daily move','log price'],
   daily: ['fund weight','absolute daily move','daily move','log price'],
   books: ['queue imbalance','relative spread','book move','YES midpoint'],
   contracts: ['queue imbalance','relative spread','price move','contract midpoint'],
@@ -57,7 +58,25 @@ function diagnostic(model,rows,forecast) {
   const baseline = Math.max(0,mean(scores.map(r => r.y)));
   return mean(top.map(r => r.y - (model.rule.daily ? 0.002 : r.x[2]))) - baseline;
 }
-export function propose(stream,groups,recent,trigger) {
+// Rank first, then leave rejected slots in cash. Net forecasts already
+// include the original fees. Only use the decision book for the hurdle.
+export function shortlist(model,rows,policy) {
+  return rows.map(({ x,key,...rest })=>{
+    const value=estimate(model,x);
+    const hurdle=policy.multiple*policy.stress(x);
+    return { ...rest,key,value,hurdle,invest:value>hurdle };
+  }).sort((a,b)=>b.value-a.value || a.key.localeCompare(b.key))
+    .slice(0,Math.min(policy.limit,Math.ceil(rows.length/5)));
+}
+function simulate(model,rows,policy) {
+  const panel=rows.map(([x,net,stress],i)=>({ key:String(i).padStart(4,'0'),x,net,stress }));
+  const slots=shortlist(model,panel,policy);
+  // Old examples lack realized stress. Use the decision estimate
+  // for those discovery examples only.
+  const value=mean(slots.map(r=>r.invest ? r.net-(r.stress ?? r.hurdle/policy.multiple) : 0));
+  return { excess:value-Math.max(0,mean(panel.map(r=>r.net))), traded:slots.some(r=>r.invest) };
+}
+export function propose(stream,groups,recent,trigger,policy) {
   const forecast = stream === 'margins';
   const cut = Math.floor(groups.length*2/3);
   const training = groups.slice(0,cut).flatMap(g => g.rows);
@@ -67,6 +86,16 @@ export function propose(stream,groups,recent,trigger) {
     if (stream==='daily') rule.daily=true;
     const model = train(rule,training);
     if (!model) continue;
+    if (policy) {
+      for (const multiple of [1,2]) {
+        const trials=evaluation.map(g=>simulate(model,g.rows,{...policy,multiple}));
+        const scores=trials.map(t=>t.excess);
+        board.push({ rule,multiple,score:mean(scores),worst:Math.min(...scores),
+          traded:trials.filter(t=>t.traded).length,repeated:recent.includes(rule.name),
+          responsive:trigger==='idle' ? rule.form==='interaction' || rule.form==='curve' : true });
+      }
+      continue;
+    }
     const scores = evaluation.map(g => diagnostic(model,g.rows,forecast));
     const score = mean(scores);
     const worst = Math.min(...scores);
@@ -78,12 +107,14 @@ export function propose(stream,groups,recent,trigger) {
       trigger === 'unstable' ? rule.form === 'linear' || rule.form === 'joint' : true;
     board.push({ rule,score,worst,repeated,responsive });
   }
-  board.sort((a,b) => Number(a.repeated)-Number(b.repeated) || Number(b.responsive)-Number(a.responsive) ||
+  board.sort((a,b) => Number(a.repeated)-Number(b.repeated) ||
+    (policy && trigger==='idle' ? b.traded-a.traded : 0) || Number(b.responsive)-Number(a.responsive) ||
     (trigger === 'unstable' ? b.worst-a.worst : b.score-a.score) || b.score-a.score);
   const first = board[0];
   if (!first || first.repeated) return null;
   return { model:train(first.rule,groups.flatMap(g => g.rows)), board,
-    screen:stream==='daily' ? 'Top fifth stressed price return vs cash and equal weight' : forecast ? 'Reduction in squared error versus zero' : 'Top fifth net return less spread and positive average return',
+    ...(policy && { multiple:first.multiple }),
+    screen:policy ? 'Stressed slot return over cash and equal weight' : stream==='daily' ? 'Top fifth stressed price return vs cash and equal weight' : forecast ? 'Reduction in squared error versus zero' : 'Top fifth net return less spread and positive average return',
     split:groups[cut-1].at, evidence:digest(groups) };
 }
 
