@@ -1,49 +1,50 @@
 # Financial brokerage engine
 
 ASSIST uses these rules for the Kalshi and Alpaca configurations.
-This engine makes decisions reproducible, portfolio
-accounting consistent and each external action attributable to the
-authority under which it occurred.
+A reviewer should be able to replay a decision, check the balances,
+and see who gave the service permission to act.
 
-Use the [shared engineering guide](https://github.com/red-cup-engineering/computer-systems-engineering-services-section/blob/main/AGENTS.md)
-for product goals, terminology, programming conventions and ownership.
-In a recursive checkout, use the version in the enclosing
+Read the [shared engineering guide](https://github.com/red-cup-engineering/computer-systems-engineering-services-section/blob/main/AGENTS.md).
+If you checked out the entire project, use the copy in
 `computer-systems-engineering-services-section`.
 
-## Design a transition
+## Write a rule for one event
 
-Begin with a concrete event and the invariant it must preserve. Use
-JavaScript ES modules and pure functions for rules. Model the inputs
-as prior state, an event, a policy version and the time available to
-the decision. Return a value that describes the transition and any
-requested effects. Keep persistence and transport in the calling layer.
+Suppose a broker fills four shares of a ten-share order. Record four
+filled and six remaining. Update cash, fees, and holdings together.
+If the broker sends the same receipt again, leave all balances unchanged.
+If the request times out, keep it open. Ask the broker what happened
+before deciding what to do next.
 
-For example, a partial fill changes the filled quantity, remaining
-quantity, cash, fees and holdings together. Processing the same receipt
-twice must leave those balances unchanged. A timeout leaves an outstanding
-obligation. Reconciliation with the venue determines the next transition.
+Write the rule as a pure function in a JavaScript ES module. Give it
+the previous state, the event, the policy version, and the time of the
+decision. Return the new state and any actions to take. Have the caller
+save the changes and send the requests.
 
-Use a common record only for a common economic meaning. A share and an
-event contract both have a quantity and a cost basis. Their rights and
-terminal cash flows differ. Ask the adapter for those facts explicitly.
+Shares and event contracts both have a quantity and a cost basis.
+Use common fields for those values. Ask the venue adapter what rights
+the holder has and what the position pays when it ends.
 
-## Follow the records
+## Where to look
 
-| Question | Starting point in `src/` |
+| Question | Files in `src/` |
 | --- | --- |
-| Who can act on which account? | `principal-contract.mjs`, `account-authority.mjs` |
+| Who can act on this account? | `principal-contract.mjs`, `account-authority.mjs` |
 | What did the account report? | `account-observation.mjs` |
-| What market evidence was available? | `market-tape.mjs` |
+| What market data did we have? | `market-tape.mjs` |
 | Which shared experiment runs next? | `strategy-search.mjs`, `portfolio.mjs` |
-| What did the separate account study decide? | `research.mjs`, `experiment.mjs` |
-| What changed in the virtual ledger or test venue? | `order-book.mjs`, `sandbox-execution.mjs`, respectively |
+| What did the study for this account decide? | `research.mjs`, `experiment.mjs` |
+| What changed in the virtual ledger? | `order-book.mjs` |
+| What happened at the test venue? | `sandbox-execution.mjs` |
 
-Keep the same mathematical rule in replay and in the running worker.
-Give persisted changes a version and test the transition from existing
-records. Use stable identities for experiments, decisions, intents and
-receipts so that each can be followed across a restart.
+## Test the rule
 
-Test with small examples whose balances can be checked by hand. Include
-a repeated receipt, a later correction, an interrupted write and a change
-of authority during a request wherever those cases apply. Exercise shared
-rules through both venue adapters.
+Use amounts you can check by hand. Run the same calculation in the
+worker and during replay. Keep the IDs of experiments, decisions,
+order intents, and receipts stable across restarts. When a saved
+record changes format, version it and test with old records.
+
+Test shared rules through both venue adapters. For receipts, test a
+duplicate and a later correction. For writes, interrupt one. For
+requests that require permission, withdraw it while a request is
+in progress. Check the balances after each event.
