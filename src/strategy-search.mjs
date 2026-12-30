@@ -7,7 +7,7 @@ import { digest, fit, unit } from './experiment.mjs';
 
 // Grammar over adapter-supplied, decision-time facts. The same expression
 // is evaluated by the discovery screen and the frozen forward rule.
-const features = {
+export const features = {
   us:['volume shock','range','five-bar move','relative move','sixty-bar move','drawdown','volatility','opening gap'],
   issuers: ['SEC margin forecast','absolute daily move','daily move','log price'],
   daily: ['fund weight','absolute daily move','daily move','log price'],
@@ -113,7 +113,7 @@ export function shortlist(model,rows,policy) {
   }).sort((a,b)=>b.value-a.value || a.key.localeCompare(b.key))
     .slice(0,Math.min(policy.limit,Math.ceil(rows.length/5)));
 }
-function simulate(model,rows,policy) {
+export function simulate(model,rows,policy) {
   const panel=rows.map(([x,net,stress],i)=>({ key:String(i).padStart(4,'0'),x,net,stress }));
   const slots=shortlist(model,panel,policy);
   // Old examples lack realized stress. Use the decision estimate

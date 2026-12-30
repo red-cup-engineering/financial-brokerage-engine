@@ -1,3 +1,4 @@
+import { investigate, freezeBasket, settleBasket } from './hypotheses.mjs';
 import { digest } from './experiment.mjs';
 import { simulateEventDrivenExecution } from '@red-cup-engineering/transaction-cost-replay-service';
 import { discoveryAllocation } from './allocation.mjs';
@@ -144,6 +145,7 @@ function barReturn(p,row,exit,at) {
 
 function finish(s,frame,quotes,plan) {
   const p=s.pending, daily=plans[s.stream]===dailyPlan, examples=[], selected=[], control=[];
+  const stressed=new Map();
   const weights=new Map(p.challenge?.positions.map(r=>[r.key,r.weight]));
   let challengeNet=0,challengeStress=0,missingWeight=false;
   let missing=0;
@@ -161,6 +163,7 @@ function finish(s,frame,quotes,plan) {
     control.push(net);
     const stress=plan!==plans.books ? plan.extra : plan.extra/row.entry;
     const weight=weights.get(row.key) ?? 0;
+    stressed.set(row.key,net-stress);
     challengeNet+=weight*net;
     challengeStress+=weight*(net-stress);
     examples.push([row.x,net,stress]);
@@ -173,6 +176,7 @@ function finish(s,frame,quotes,plan) {
       measured,cash:p.challenge.cash,net:measured ? challengeNet : null,stress:measured ? challengeStress : null,
       benchmark:measured ? mean(control) : null};
   }
+  settleBasket(s,frame,stressed,control,gap);
   if (gap || missing) s.gaps++;
   if (!gap && s.active?.phase!=='holdout') {
     const n=Math.min(examples.length,96);
@@ -292,6 +296,7 @@ export function rankFrame(s,frame) {
       });
   }
   s.pending={ at:frame.at,received:frame.received,step:0,attempted:!frame.historical,forward:!frame.historical,rows,picks,...(slots && {slots}) };
+  if(s.inquiry) freezeBasket(s,allocation(s.stream));
 }
 
 // Return aggregate historical evidence only. The running study never
@@ -319,4 +324,12 @@ export function rankingReport(s) {
       examples:(active?.multiple ? pending.slots.filter(r=>r.invest).map(r=>r.symbol) : pending.picks).slice(0,6),
       ...(pending.slots && { slots:pending.slots }) },
     last:last && { ...last,symbols:last.symbols.slice(0,6) } };
+}
+
+// Run once after a sample. Preserve the clock of the most recent receipt.
+export async function researchHypotheses(study,at) {
+  if (!study || !['books','daily','us'].includes(study.stream)) return;
+  const policy=allocation(study.stream);
+  await investigate(study,Math.max(at,study.at ?? 0,study.pending?.received ?? 0),policy);
+  freezeBasket(study,policy);
 }
