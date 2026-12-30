@@ -25,6 +25,7 @@
     "test:account-observation": "node --test test/account-observation.test.mjs"
   },
   "dependencies": {
+    "@red-cup-engineering/deterministic-ridge-fit-service": "0.1.5-dev.0 || ^0.1.5",
     "@red-cup-engineering/computer-file-engineering-services-section": "^0.8.17-dev.0",
     "@red-cup-engineering/computer-code-engine": "^0.1.0",
     "@red-cup-engineering/semiotic-eavt-engineering-services-section": "^0.6.0",

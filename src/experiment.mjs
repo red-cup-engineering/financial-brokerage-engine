@@ -1,3 +1,4 @@
+import { fitRidgeDesign } from '@red-cup-engineering/deterministic-ridge-fit-service';
 import { successor } from './campaign.mjs';
 import { createHash } from 'node:crypto';
 import { openBooks, transition } from './order-book.mjs';
@@ -18,18 +19,9 @@ function dot(a, b) { return a.reduce((sum, v, i) => sum + v * b[i], 0); }
 // Ridge regression on residuals from the declared prior. Once trained, the
 // fit stays frozen for validation and holdout. Outcomes enter only on close.
 export function fit(rows, width) {
-  const matrix = Array.from({ length: width }, (_, i) => Array.from({ length: width + 1 }, (_, j) =>
-    rows.reduce((sum, row) => sum + row.x[i] * (j === width ? row.target - row.prior : row.x[j]),
-      i === j ? protocol.ridge : 0)));
-  for (let i = 0; i < width; i++) {
-    const pivot = matrix[i][i];
-    for (let j = i; j <= width; j++) matrix[i][j] /= pivot;
-    for (let k = 0; k < width; k++) if (k !== i) {
-      const factor = matrix[k][i];
-      for (let j = i; j <= width; j++) matrix[k][j] -= factor * matrix[i][j];
-    }
-  }
-  return matrix.map(row => row[width]);
+  if (rows[0]?.x.length !== width) throw new TypeError('Unexpected experiment design width');
+  return fitRidgeDesign({ rows:rows.map(row=>row.x),
+    targets:rows.map(row=>row.target-row.prior), lambda:protocol.ridge });
 }
 
 // Precommit one unit on every opportunity. Missed limits earn zero.
