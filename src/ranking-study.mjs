@@ -1,4 +1,5 @@
 import { digest } from './experiment.mjs';
+import { simulateEventDrivenExecution } from '@red-cup-engineering/transaction-cost-replay-service';
 import { discoveryAllocation } from './allocation.mjs';
 import { compareSearch, propose, shortlist, synthesize } from './strategy-search.mjs';
 
@@ -10,6 +11,7 @@ const day = 86400000;
 const dailyPlan={ lag:2, maxStep:5*day, cost:0.002, extra:0.002 };
 const plans = {
   daily:dailyPlan, issuers:dailyPlan,
+  us:{lag:1,maxStep:300000,extra:0.001,cost:0},
   intraday:{ lag:1, maxStep:12*60000, cost:0.001, extra:0.001 },
   books:{ lag:1, maxStep:12*60000, cost:0, extra:10000 }
 };
@@ -44,7 +46,7 @@ export function refreshChallenger(s,at) {
     return;
   }
   const recent=s.history.slice(-4).map(h=>h.name);
-  const id=digest([2,s.stream,s.hold,s.training,s.trigger,recent,s.attempts]);
+  const id=digest([3,s.stream,s.hold,s.training,s.trigger,recent,s.attempts]);
   if (s.challenger?.id!==id) {
     const model=synthesize(s.stream,s.training,recent,s.trigger,s.attempts+1);
     if (!model) { delete s.challenger; return; }
@@ -79,7 +81,7 @@ function launch(s,frame) {
   const number = ++s.attempts;
   s.screened+=board.length;
   const id=digest([s.version,s.stream,number,frame.id,evidence,model,s.hold,choice.multiple]);
-  s.active={ id,number,...(choice.comparison && {comparison:choice.comparison}),...(choice.synthesis && {synthesis:choice.synthesis}),multiple:choice.multiple,hold:s.hold,parent:prior?.id ?? null,trigger:s.trigger,model,registered:frame.at,
+  s.active={ id,number,lineage:choice.lineage,...(choice.comparison && {comparison:choice.comparison}),...(choice.synthesis && {synthesis:choice.synthesis}),multiple:choice.multiple,hold:s.hold,parent:prior?.id ?? null,trigger:s.trigger,model,registered:frame.at,
     source:frame.id,received:frame.received,evidence,split,phase:'validation',results:[],
     alternatives:board.slice(0,4).map(({rule,score,multiple})=>({ name:rule.name,score,multiple })) };
 }
@@ -124,6 +126,22 @@ function assess(s,result) {
   if (phase==='holdout' || verdict==='coverage') s.training=[];
 }
 
+// A one-share-equivalent lot can trade up to 1% of the observed
+// five-minute volume. The simulated exit must completely flatten the lot.
+function barReturn(p,row,exit,at) {
+  const market=(price,volume)=>({share:{price:price/1000000,volume}});
+  const iso=n=>new Date(n).toISOString();
+  const report=simulateEventDrivenExecution({initialCapital:row.entry/1000000,
+    execution:{maximumParticipationRate:0.01,spreadBps:5,impactBpsAtFullParticipation:20},
+    periodsPerYear:1,periods:[
+      {at:iso(p.at),fillAt:iso(p.entryAt),outcomeAt:iso(at),market:market(row.entry,row.volume),
+        weights:{share:1},realizedReturns:{share:exit.bid/row.entry-1}},
+      {at:iso(at),fillAt:iso(at),outcomeAt:iso(at+1),market:market(exit.bid,exit.volume),
+        weights:{},realizedReturns:{share:0}}
+    ]});
+  return Object.keys(report.finalWeights).length ? null : report.metrics.totalReturn;
+}
+
 function finish(s,frame,quotes,plan) {
   const p=s.pending, daily=plans[s.stream]===dailyPlan, examples=[], selected=[], control=[];
   const weights=new Map(p.challenge?.positions.map(r=>[r.key,r.weight]));
@@ -138,7 +156,8 @@ function finish(s,frame,quotes,plan) {
       if (row.pick) missing++;
       continue;
     }
-    const net=ratio-1-plan.cost;
+    const net=plan===plans.us ? barReturn(p,row,exit,frame.at) : ratio-1-plan.cost;
+    if(net===null) { if(row.pick) missing++; continue; }
     control.push(net);
     const stress=plan!==plans.books ? plan.extra : plan.extra/row.entry;
     const weight=weights.get(row.key) ?? 0;
@@ -147,7 +166,7 @@ function finish(s,frame,quotes,plan) {
     examples.push([row.x,net,stress]);
     if (row.pick) selected.push([net,net-stress,row.invest]);
   }
-  const gap=control.length < Math.max(12,p.rows.length*0.85);
+  const gap=control.length < Math.max(s.stream==='us'?5:12,p.rows.length*0.85);
   if (p.challenge) {
     const measured=!gap && !missingWeight && p.forward && !frame.historical && p.entryAt>p.challenge.at;
     s.challengeResult={id:p.challenge.id,program:p.challenge.program,at:frame.at,
@@ -157,7 +176,7 @@ function finish(s,frame,quotes,plan) {
   if (gap || missing) s.gaps++;
   if (!gap && s.active?.phase!=='holdout') {
     const n=Math.min(examples.length,96);
-    s.training.push({ at:frame.at,rows:Array.from({length:n},(_,i)=>examples[Math.floor(i*examples.length/n)]) });
+    s.training.push({ at:frame.at,sources:[frame.id],rows:Array.from({length:n},(_,i)=>examples[Math.floor(i*examples.length/n)]) });
     s.training=s.training.slice(-12);
   }
   s.groups++;
@@ -222,7 +241,10 @@ export function rankFrame(s,frame) {
       for (const r of p.rows) {
         const q=quotes.get(r.key);
         if (!q || p.broken || (daily && Math.abs(q.ask/r.price-1)>0.30)) r.missing=true;
-        if (!r.missing && p.step===plan.lag) r.entry=q.ask+q.fee;
+        if (!r.missing && p.step===plan.lag) {
+          r.entry=q.ask+q.fee;
+          if (plan===plans.us) r.volume=q.volume;
+        }
       }
       if (p.step===plan.lag) {
         p.entryAt=frame.at;
@@ -247,7 +269,7 @@ export function rankFrame(s,frame) {
     const price=mid(q), before=previous.get(q.key);
     if (!before || (daily && (price<500 || Math.abs(price/before-1)>0.30))) continue;
     const move=price/before-1;
-    const x=[1,q.feature,daily ? Math.abs(move) : (q.ask-q.bid)/price,
+    const x=s.stream==='us' ? q.vector : [1,q.feature,daily ? Math.abs(move) : (q.ask-q.bid)/price,
       move,daily ? Math.log(price) : price/1000000];
     rows.push({ key:q.key,symbol:q.symbol,price,x });
   }
@@ -255,7 +277,7 @@ export function rankFrame(s,frame) {
     rows.sort((a,b)=>b.x[1]-a.x[1] || a.key.localeCompare(b.key));
     rows.length=Math.min(500,rows.length);
   }
-  if (rows.length<16) return;
+  if (rows.length<(s.stream==='us'?6:16)) return;
   const picks=[];
   let slots;
   if (s.active) {
@@ -284,11 +306,11 @@ export function rankingReport(s) {
   if (!s) return;
   const { active,pending,previous,training,last,comparison,...report }=s;
   const step=pending?.step;
-  const next=step==null ? 'Wait for comparable prices' : step<plans[s.stream].lag ?
+  const next=s.stream==='us' ? 'Resume this cohort on its next captured session' : step==null ? 'Wait for comparable prices' : step<plans[s.stream].lag ?
     'Check later entry prices' : step+1<plans[s.stream].lag+s.hold ?
     'Track holdings until the scheduled exit' : 'Measure exit against cash and the full panel';
   return { ...report,training:training.length,next,
-    method:s.stream==='issuers' ? 'SEC forecasts and daily stock valuations' : s.stream==='intraday' ? 'XGAT intraday replay' : s.stream==='daily' ? 'Daily stock marks' : 'Short interval YES books',
+    method:s.stream==='us' ? 'US five-minute bar replay' : s.stream==='issuers' ? 'SEC forecasts and daily stock valuations' : s.stream==='intraday' ? 'XGAT intraday replay' : s.stream==='daily' ? 'Daily stock marks' : 'Short interval YES books',
     active:active && { ...active,results:undefined,progress:active.results.length,
       attemptsForward:active.results.filter(r=>r.attempted ?? r.forward).length,
       completedForward:active.results.filter(r=>r.forward && !r.missing).length },

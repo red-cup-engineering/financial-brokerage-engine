@@ -9,6 +9,8 @@ test('paired evidence counts intervals and preserves serial dependence',()=>{
   assert.equal(pairedEvidence(runs).signTail,0.75);
   assert.equal(pairedEvidence(runs.slice(1)).lower,null);
   assert.throws(()=>pairedEvidence([NaN]));
+  assert.deepEqual(pairedEvidence([...runs,...runs]).bootstrap,pairedEvidence([...runs,...runs]).bootstrap);
+  assert.deepEqual(pairedEvidence(Array(16).fill(2)).bootstrap,{draws:512,lower:2,upper:2});
 });
 for (const stream of ['daily','intraday','books']) {
   test(stream+' selects before seeing later outcomes and purges the intervening group',()=>{

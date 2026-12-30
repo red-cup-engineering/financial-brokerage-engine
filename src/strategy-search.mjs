@@ -1,5 +1,6 @@
 import { synthesizeRegressionProgram } from '@red-cup-engineering/strategy-program-synthesis-work-lot-service/regression-program';
 import { predictRegressionTree } from '@red-cup-engineering/computer-inference-engine/regression-tree';
+import { evidenceSplit } from './discovery-lineage.mjs';
 import { pairedEvidence, compareProcedures } from './validation.mjs';
 import { successor } from './campaign.mjs';
 import { digest, fit, unit } from './experiment.mjs';
@@ -7,6 +8,7 @@ import { digest, fit, unit } from './experiment.mjs';
 // Grammar over adapter-supplied, decision-time facts. The same expression
 // is evaluated by the discovery screen and the frozen forward rule.
 const features = {
+  us:['volume shock','range','five-bar move','relative move','sixty-bar move','drawdown','volatility','opening gap'],
   issuers: ['SEC margin forecast','absolute daily move','daily move','log price'],
   daily: ['fund weight','absolute daily move','daily move','log price'],
   intraday: ['queue imbalance','relative spread','book move','EUR midpoint'],
@@ -44,12 +46,42 @@ function factors(x,terms) {
   if (!terms) return x.slice(1);
   return terms.map(([i,j])=>j ? Math.max(-1e9,Math.min(1e9,x[i]*x[j])) : x[i]);
 }
+// The second dimension conditions an empirical return distribution on
+// a market regime. Estimate cuts and shrink cell means using the fit
+// prefix alone. Unobserved combinations predict no edge.
+function partition(cuts,x) { return cuts.filter(c=>x>c).length; }
+function region(rule,x) {
+  return partition(rule.left,x[rule.i])*(rule.right.length+1)+partition(rule.right,x[rule.j]);
+}
+function regimes(stream,training,trigger) {
+  const names=features[stream],rules=[];
+  const quantiles=(i,levels)=>{
+    const xs=training.map(([x])=>x[i]).sort((a,b)=>a-b);
+    const cuts=levels.map(p=>xs[Math.floor((xs.length-1)*p)]);
+    return [...new Set(cuts)].filter(x=>x<xs.at(-1));
+  };
+  for(let i=1;i<=names.length;i++) for(let j=1;j<=names.length;j++) {
+    if(i===j || (trigger==='costs' && i!==2 && j!==2)) continue;
+    const left=quantiles(i,trigger==='unstable'?[0.5]:[0.25,0.75]),right=quantiles(j,[0.5]);
+    if(!left.length || !right.length) continue;
+    rules.push({form:'regime',i,j,left,right,name:names[i-1]+' by '+names[j-1]+' regime'});
+  }
+  return rules;
+}
 export function estimate(model,x) {
+  if (model.members) return mean(model.members.map(m=>estimate(m,x)));
+  if (model.rule.form==='regime') return model.returns[region(model.rule,x)];
   if (model.program) return predictRegressionTree(model.program.tree,factors(x,model.program.terms));
   const values = vector(model,x);
   return model.weights.reduce((s,w,i) => s + w * values[i],0);
 }
 function train(rule,data) {
+  if (rule.form==='regime') {
+    const cells=Array.from({length:(rule.left.length+1)*(rule.right.length+1)},()=>[]);
+    for(const [x,y] of data) cells[region(rule,x)].push(y);
+    if (cells.filter(c=>c.length>=4).length<2) return null;
+    return {rule,returns:cells.map(c=>c.length<4?0:c.reduce((s,y)=>s+y,0)/(c.length+8))};
+  }
   const values = data.map(([x]) => terms(rule,x));
   const center = values[0].map((_,i) => mean(values.map(v => v[i])));
   const scale = center.map((m,i) => Math.sqrt(mean(values.map(v => (v[i]-m)**2))));
@@ -99,6 +131,7 @@ function fitTree(stream,groups,recent,trigger,generation) {
   const names=[...features[stream]],terms=names.map((_,i)=>[i+1]);
   const width=names.length;
   for(let i=1;i<=width;i++) for(let j=i+1;j<=width;j++) {
+    if (terms.length>=16) break;
     if (trigger==='costs' && i!==2 && j!==2) continue;
     terms.push([i,j]);
     names.push(names[i-1]+' × '+names[j-1]);
@@ -114,7 +147,13 @@ function fitTree(stream,groups,recent,trigger,generation) {
     i:terms[program.tree.feature][0],...(terms[program.tree.feature][1] && {j:terms[program.tree.feature][1]}),daily:stream==='daily'},program:{...program,terms}};
 }
 
-// A fitted multivariate ridge and a generated tree are distinct learning
+function pooledRegimes(stream,data,trigger) {
+  const members=regimes(stream,data,trigger).map(r=>train(r,data)).filter(Boolean);
+  if (members.length<2) return null;
+  return {rule:{form:'regimes',name:'Pooled conditional means',daily:stream==='daily'},members};
+}
+
+// Ridge, conditional means and a generated tree are distinct learning
 // procedures. Refit on each permitted prefix. The comparison never grants
 // order authority or replaces the prospective qualification stages.
 export function compareSearch(stream,groups,policy) {
@@ -123,7 +162,7 @@ export function compareSearch(stream,groups,policy) {
     const columns=features[stream].map((_,i)=>i+1)
       .filter(i=>data.some(([x])=>x[i]!==data[0][0][i]));
     const ridge=columns.length && train({form:'panel',columns},data);
-    return {ridge,tree:fitTree(stream,earlier,[],'initial',1)};
+    return {ridge,regimes:pooledRegimes(stream,data,'initial'),tree:fitTree(stream,earlier,[],'initial',1)};
   },(model,rows)=>simulate(model,rows,policy));
 }
 
@@ -136,11 +175,15 @@ export function propose(stream,groups,recent,trigger,policy,generation=1) {
   const learned=synthesize(stream,groups,recent,trigger,generation);
   const comparison=learned && !forecast && groups.every(g=>g.rows.length) ?
     compareSearch(stream,groups,policy ?? {multiple:1,limit:5,stress:x=>x[2]}) : undefined;
+  const lineage=forecast ? null : evidenceSplit(stream,groups,cut);
   const rules=[...grammar(stream)];
+  if (!forecast) rules.push(...regimes(stream,training,trigger));
+  const pooled=forecast ? null : pooledRegimes(stream,training,trigger);
+  if (pooled) rules.push(pooled.rule);
   if (learned) rules.push(learned.rule);
   for (const rule of rules) {
     if (stream==='daily') rule.daily=true;
-    const model = rule===learned?.rule ? learned : train(rule,training);
+    const model = rule===learned?.rule ? learned : rule===pooled?.rule ? pooled : train(rule,training);
     if (!model) continue;
     if (policy) {
       for (const multiple of [1,2]) {
@@ -148,7 +191,7 @@ export function propose(stream,groups,recent,trigger,policy,generation=1) {
         const scores=trials.map(t=>t.excess);
         board.push({ rule,multiple,score:mean(scores),worst:Math.min(...scores),
           traded:trials.filter(t=>t.traded).length,repeated:recent.includes(rule.name),
-          responsive:trigger==='idle' ? ['interaction','curve','tree'].includes(rule.form) : true });
+          responsive:trigger==='idle' ? ['interaction','curve','tree','regime'].includes(rule.form) : true });
       }
       continue;
     }
@@ -159,24 +202,25 @@ export function propose(stream,groups,recent,trigger,policy,generation=1) {
     // Following an unstable result, rank by worst period. After a cost
     // failure prefer models explicitly conditioning on spread.
     const responsive = trigger === 'costs' ? rule.i === 2 || rule.j === 2 :
-      trigger === 'idle' ? ['interaction','curve','tree'].includes(rule.form) :
-      trigger === 'unstable' ? ['linear','joint','tree'].includes(rule.form) : true;
+      trigger === 'idle' ? ['interaction','curve','tree','regime'].includes(rule.form) :
+      trigger === 'unstable' ? ['linear','joint','tree','regime'].includes(rule.form) : true;
     board.push({ rule,score,worst,repeated,responsive });
   }
   board.sort((a,b) => Number(a.repeated)-Number(b.repeated) ||
     (policy && trigger==='idle' ? b.traded-a.traded : 0) || Number(b.responsive)-Number(a.responsive) ||
     (trigger === 'unstable' ? b.worst-a.worst : b.score-a.score) || b.score-a.score);
   // Use early fold ranking to break economically tied discovery scores.
-  if (comparison?.selected==='tree') {
+  if (comparison && ['tree','regimes'].includes(comparison.selected)) {
     const top=board[0];
-    const index=board.findIndex(r=>r.rule.form==='tree' && r.score===top.score &&
+    const index=board.findIndex(r=>r.rule.form===comparison.selected && r.score===top.score &&
       r.worst===top.worst && r.responsive===top.responsive && r.repeated===top.repeated && r.traded===top.traded);
     if (index>0) board.unshift(...board.splice(index,1));
   }
   const first = board[0];
   if (!first || first.repeated) return null;
   const selected=first.rule===learned?.rule;
-  return { ...(comparison && {comparison}), model:selected ? learned : train(first.rule,groups.flatMap(g => g.rows)), board,
+  return { ...(comparison && {comparison}),...(lineage && {lineage}),
+    model:selected ? learned : first.rule===pooled?.rule ? pooled : train(first.rule,first.rule.form==='regime'?training:groups.flatMap(g=>g.rows)),board,
     ...(learned && { synthesis:{ ...learned.program,selected,
       score:board.find(row=>row.rule===learned.rule).score } }),
     ...(policy && { multiple:first.multiple }),
@@ -195,7 +239,7 @@ export function startSearch(stream) {
 function learn(search,wave,rows) {
   const { groups } = search;
   const n = Math.min(design.perGroup,rows.length);
-  groups.push({ at:wave.at, count:wave.count, missing:wave.missing,
+  groups.push({ at:wave.at,sources:[digest([search.stream,wave.at])], count:wave.count, missing:wave.missing,
     rows:Array.from({ length:n },(_,i) => rows[Math.floor(i*rows.length/n)]) });
   if (groups.length > design.window) groups.shift();
 }
@@ -247,7 +291,7 @@ function assess(waves,alpha) {
   if (result.stress <= 0) return 'costs';
   if (result.stress <= result.uniform) return 'benchmark';
   const evidence=pairedEvidence(waves.map(w=>(w.stress-Math.max(0,w.uniform))/unit),design.block);
-  if (alpha ? evidence.signTail>alpha || !(evidence.lower>0) : evidence.wins<4) return 'unstable';
+  if (alpha ? evidence.signTail>alpha || !(evidence.lower>0) || !(evidence.bootstrap?.lower>0) : evidence.wins<4) return 'unstable';
   return 'pass';
 }
 export function closeGroup(search,wave,rows,source) {

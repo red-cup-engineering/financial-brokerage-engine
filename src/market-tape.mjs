@@ -5,7 +5,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 const encode = value => Buffer.from(JSON.stringify(value));
 const check = (ok, error) => { if (!ok) throw new Error(error); };
 const MiB = 1048576;
-const format = 14;
+const format = 15;
 
 function load(tape,id) { return JSON.parse(readBlob(tape.root,id)); }
 function save(tape,bytes) { return saveBlob(tape.root,bytes); }
@@ -59,9 +59,10 @@ function capture(adapter, ctx, pages, clock, tape, fetchImpl) {
     const headers = { Accept: format === 'bytes' ? '*/*' : 'application/json', 'User-Agent': url.hostname.endsWith('.sec.gov') ? '561 Group ASSIST ops@561.group' : 'ASSIST-Research/1.0' };
     Object.assign(headers,ctx.access.headers?.(url));
     let response, sent;
+    const timeout=adapter.timeout?.(url) ?? 30000;
     for (let attempt = 0; attempt < 5; attempt++) {
       sent = clock();
-      response = await fetchImpl(url, { method:'GET',headers,redirect:adapter.redirect ? 'manual' : 'error',signal:AbortSignal.timeout(30000) });
+      response = await fetchImpl(url, { method:'GET',headers,redirect:adapter.redirect ? 'manual' : 'error',signal:AbortSignal.timeout(timeout) });
       if (adapter.redirect && [301,302,307,308].includes(response.status)) {
         const to=new URL(response.headers.get('location'),url);
         await response.body?.cancel();
@@ -70,7 +71,7 @@ function capture(adapter, ctx, pages, clock, tape, fetchImpl) {
         // URL and the received bytes are sufficient to reproduce the read.
         response=await fetchImpl(to,{method:'GET',redirect:'error',signal:AbortSignal.timeout(30000)});
       }
-      if (![429,502,503,504].includes(response.status) || attempt === 4) break;
+      if (timeout<30000 || ![429,502,503,504].includes(response.status) || attempt === 4) break;
       const retry = response.headers.get('retry-after');
       const delay = retry == null ? 0 : /^\d+$/u.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - Date.now();
       await response.body?.cancel();

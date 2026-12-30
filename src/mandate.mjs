@@ -1,3 +1,4 @@
+import { requireFinancialAccountAuthority } from '@red-cup-engineering/financial-engine';
 import { sizeTargets, basketRisk } from './allocation.mjs';
 import { digest, protocol, unit } from './experiment.mjs';
 import { journal, saveBlob, readBlob } from './journal.mjs';
@@ -11,7 +12,7 @@ const money = value => {
   return Number.isSafeInteger(n) ? n : null;
 };
 
-export function mandate({ scope, venue, environment, at, revision, input }) {
+export function mandate({ scope, principal=scope, venue, environment, at, revision, input }) {
   const programsHere = programs[venue+':'+environment];
   const capital = money(input.capital), loss = money(input.loss);
   const positions=Number(input.positions ?? 1);
@@ -21,15 +22,19 @@ export function mandate({ scope, venue, environment, at, revision, input }) {
       capital > protocol.orderLimit || loss > Math.min(capital,protocol.lossLimit) ||
       !['study','all'].includes(input.universe) || !['net','conservative'].includes(input.goal))
     throw Error('invalid-mandate');
-  const record = { version:1, scope, venue, environment, at, revision, capital, loss, units, positions,
+  const record = { version:1, scope, principal, venue, environment, at, revision, capital, loss, units, positions,
     expires:at+days*86400000, horizons:input.universe === 'all' ? programsHere : programsHere.slice(0,1),
     goal:input.goal, actions:['enter','close'], benchmark:'cash and unchanged holdings' };
   return { ...record,id:digest(record) };
 }
-export function authorized(grant, scope, venue, environment, now) {
+export function authorized(grant, scope, venue, environment, now, principal=scope) {
   if (grant?.version !== 1) return false;
   const { id,...body } = grant;
-  return id === digest(body) && scope === grant.scope && venue === grant.venue &&
+  try {
+    requireFinancialAccountAuthority({principal,accountReference:scope},
+      {principal:grant.principal,accountReference:grant.scope});
+  } catch { return false; }
+  return id === digest(body) && venue === grant.venue &&
     environment === grant.environment && Boolean(programs[venue+':'+environment]) &&
     now >= grant.at && now < grant.expires;
 }
@@ -42,14 +47,14 @@ export function statement({ cash, positions, orders, at, partial }) {
 // Only one basket at a time may enter a dedicated test account. Pending
 // broker effects consume all entry capacity. Limit loss as if the entire
 // purchase could be lost, including the estimated entry fee.
-export function decidePortfolio({ scope, venue, snapshot, revision, grant, orders, forecasts, now, blocked }) {
+export function decidePortfolio({ scope, principal=scope, venue, snapshot, revision, grant, orders, forecasts, now, blocked }) {
   const base = { version:3, at:now, scope, venue, environment:snapshot.environment, revision,
     mandate:grant?.id ?? null, realized:orders.realized, next:now+300000, alternatives:[] };
   function finish(reason, target=null) {
     const record = { ...base,reason,target,targets:base.targets ?? (target ? [target] : []) };
     return { ...record,id:digest(record) };
   }
-  if (!authorized(grant,scope,venue,snapshot.environment,now)) return finish('No current test mandate');
+  if (!authorized(grant,scope,venue,snapshot.environment,now,principal)) return finish('No current test mandate');
   if (blocked || orders.halted || orders.unresolved) return finish('Reconcile outstanding exposure first');
   const reading = statement(snapshot);
   if (!reading || reading.partial || reading.at > now || now-reading.at > 600000) return finish('Account evidence incomplete or stale');

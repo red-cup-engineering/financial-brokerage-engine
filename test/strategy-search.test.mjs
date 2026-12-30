@@ -19,8 +19,9 @@ function ready(stream='crypto') {
 test('reproducible discovery uses only the appropriate signal vocabulary and freezes later predictions', () => {
   const s = ready();
   assert.deepEqual(s,ready());
-  assert.equal(s.active.board.length,13);
-  assert.equal(ready('contracts').active.board.length,21);
+  assert.equal(s.active.board.filter(r=>r.rule.form==='regime').length,6);
+  assert.equal(s.active.board.length,20);
+  assert.equal(ready('contracts').active.board.length,34);
   assert.notEqual(ready('stocks').active.id,ready('contracts').active.id);
   assert.ok(!JSON.stringify(s.active).includes('margin forecast'));
   assert.ok(!propose('crypto',s.groups.map(g => ({ ...g,rows:rows.map(() => rows[0]) })),[],'initial'));
