@@ -64,7 +64,9 @@ export function shortlist(model,rows,policy) {
   return rows.map(({ x,key,...rest })=>{
     const value=estimate(model,x);
     const hurdle=policy.multiple*policy.stress(x);
-    return { ...rest,key,value,hurdle,invest:value>hurdle };
+    const bound=policy.payout?.(x,policy.multiple);
+    return { ...rest,key,value,hurdle,invest:value>hurdle && (bound?.feasible ?? true),
+      ...(bound && {ceiling:bound.ceiling}) };
   }).sort((a,b)=>b.value-a.value || a.key.localeCompare(b.key))
     .slice(0,Math.min(policy.limit,Math.ceil(rows.length/5)));
 }

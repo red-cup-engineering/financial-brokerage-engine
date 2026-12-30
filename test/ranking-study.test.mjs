@@ -133,3 +133,27 @@ for (const stream of ['daily','books','issuers']) {
     assert.equal(s.last.pair.net,0);
   });
 }
+test('a projected YES profit must fit under the payout at the observed ask',()=>{
+  const frame=i=>({at:i*300000,received:i*300000+1,id:String(i),
+    rows:Array.from({length:25},(_,j)=>{
+      const ask=[950000,940000,930000,920000,910000][j%5];
+      return {key:String(j).padStart(2,'0'),symbol:'Q'+j,feature:0,ask,bid:ask-10000,fee:30000};
+    })});
+  for (const multiple of [1,2]) {
+    const s=startRanking('books');
+    rankFrame(s,frame(1),4);
+    s.active={ id:'bounded',number:1,bounded:true,multiple,phase:'validation',results:[],
+      model:{rule:{i:1,form:'linear'},weights:[0.06,0],center:[0],scale:[1]} };
+    rankFrame(s,frame(2),4);
+    const {slots}=s.pending;
+    assert.deepEqual(slots.map(r=>r.invest),[false,false,false,multiple===1,true]);
+    assert.equal(slots[1].ceiling,0);
+    assert.equal(slots[2].ceiling,10000/960000);
+    const restart=JSON.parse(JSON.stringify(s));
+    rankFrame(restart,frame(3),4);
+    assert.deepEqual(restart.pending.slots,slots);
+    rankFrame(restart,frame(4),4);
+    assert.equal(restart.last.pair.invested,3-multiple);
+    assert.ok(restart.last.stress<0);
+  }
+});

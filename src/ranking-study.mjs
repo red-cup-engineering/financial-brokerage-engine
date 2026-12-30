@@ -12,12 +12,19 @@ const plans = {
   books:{ lag:1, maxStep:12*60000, cost:0, extra:10000 }
 };
 
-function allocation(stream,multiple=1) {
+const bookCost=x=>Math.round(x[4]*1000000*(1+x[2]/2))+30000;
+function allocation(stream,multiple=1,bounded=false) {
   const plan=plans[stream];
   return { multiple,limit:plan===dailyPlan ? 10 : 5,
     // x[4] is YES midpoint in dollars. x[2] is spread over midpoint.
     stress:plan===dailyPlan ? ()=>plan.extra :
-      x=>plan.extra/(Math.round(x[4]*1000000*(1+x[2]/2))+30000) };
+      x=>plan.extra/bookCost(x),
+    // A future ask is unknown. Never require a price improvement for
+    // the model to have a chance of clearing stress at a dollar exit.
+    ...(bounded && plan===plans.books && { payout:(x,threshold)=>{
+      const cost=bookCost(x), room=1000000-30000-cost;
+      return { ceiling:room/cost,feasible:room>threshold*plan.extra };
+    } }) };
 }
 
 export function startRanking(stream) {
@@ -46,7 +53,7 @@ function launch(s,frame) {
   if (s.active || s.training.length<6) return;
   const prior = s.history.at(-1);
   const choice = propose(s.stream,s.training,s.history.slice(-4).map(h=>h.name),s.trigger,
-    s.version>=3 ? allocation(s.stream) : undefined);
+    s.version>=3 ? allocation(s.stream,1,s.version>=4) : undefined);
   if (!choice) return;
   const { model,board,evidence,split } = choice;
   const number = ++s.attempts;
@@ -55,7 +62,7 @@ function launch(s,frame) {
   if (s.version>=2) identity.push(s.hold);
   if (choice.multiple) identity.push(choice.multiple);
   const id=digest(identity);
-  s.active={ id,number,...(choice.multiple && {multiple:choice.multiple}),...(s.version>=2 && {hold:s.hold}),parent:prior?.id ?? null,trigger:s.trigger,model,registered:frame.at,
+  s.active={ id,number,...(s.version>=4 && {bounded:true}),...(choice.multiple && {multiple:choice.multiple}),...(s.version>=2 && {hold:s.hold}),parent:prior?.id ?? null,trigger:s.trigger,model,registered:frame.at,
     source:frame.id,received:frame.received,evidence,split,phase:'validation',results:[],
     alternatives:board.slice(0,4).map(({rule,score,multiple})=>({ name:rule.name,score,...(multiple && {multiple}) })) };
 }
@@ -166,7 +173,7 @@ function finish(s,frame,quotes,plan) {
  */
 export function rankFrame(s,frame,version=2) {
   if (version>=2) upgradeRanking(s);
-  if (version>=3) s.version=3;
+  if (version>=3) s.version=version;
   const plan=plans[s.stream],daily=plans[s.stream]===dailyPlan;
   if (!Number.isSafeInteger(frame.at) || !Number.isSafeInteger(frame.received) ||
       frame.at>frame.received || !frame.id) throw Error('invalid-ranking-frame');
@@ -229,13 +236,16 @@ export function rankFrame(s,frame,version=2) {
   if (s.active) {
     const model=s.active.model;
     if (s.version>=3) {
-      const policy=allocation(s.stream,s.active.multiple);
+      // Leave any registered version 3 cash policy unchanged. Older
+      // mandatory baskets use the new rule only as a comparison.
+      const bounded=s.version>=4 && (s.active.bounded || !s.active.multiple);
+      const policy=allocation(s.stream,s.active.multiple,bounded);
       slots=shortlist(model,rows.map(r=>({key:r.key,x:r.x,r})),policy)
-        .map(({r,value,hurdle,invest})=>{
+        .map(({r,value,hurdle,invest,ceiling})=>{
           r.pick=true;
           r.invest=invest;
           picks.push(r.symbol);
-          return { symbol:r.symbol,value,hurdle,invest };
+          return { symbol:r.symbol,value,hurdle,invest,...(ceiling!=null && {ceiling}) };
         });
     } else {
       const ranked=rows.map(r=>({ r,value:estimate(model,r.x) }))
