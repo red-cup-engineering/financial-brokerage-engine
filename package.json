@@ -25,6 +25,10 @@
     "test:account-observation": "node --test test/account-observation.test.mjs"
   },
   "dependencies": {
+    "@red-cup-engineering/computer-inference-engine": "0.2.31-dev.0 || ^0.2.31",
+    "@red-cup-engineering/strategy-program-synthesis-work-lot-service": "0.1.10-dev.0 || ^0.1.10",
+    "@red-cup-engineering/mandate-portfolio-allocation-service": "0.2.7-dev.0 || ^0.2.7",
+    "@red-cup-engineering/position-sizing-service": "0.5.6-dev.0 || ^0.5.6",
     "@red-cup-engineering/deterministic-ridge-fit-service": "0.1.5-dev.0 || ^0.1.5",
     "@red-cup-engineering/computer-file-engineering-services-section": "^0.8.17-dev.0",
     "@red-cup-engineering/computer-code-engine": "^0.1.0",

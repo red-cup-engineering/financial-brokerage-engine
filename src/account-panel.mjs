@@ -20,7 +20,7 @@ export function accountPanel({ file,scope,codec,adapter }) {
   function read(row) {
     const record = JSON.parse(codec.open(readBlob(file,row.body).toString(),'panel/'+row.seq));
     check(record.scope === scope && record.seq === row.seq && record.previous === row.previous &&
-      record.version === 1 && record.id === digest(record.state));
+      [1,2].includes(record.version) && record.id === digest(record.state));
     return record;
   }
   const last = pointer => pointer.seq ? read(log.newest(pointer,1).next().value).state : null;
@@ -47,17 +47,20 @@ export function accountPanel({ file,scope,codec,adapter }) {
     const input = { ...result,at,source:digest([scope,start,result]) };
     const next = advance(state,input,adapter,scope);
     const seq = head.seq+1;
-    const record = { version:1,scope,seq,previous:head.id,input,state:next,id:digest(next) };
+    const record = { version:2,scope,seq,previous:head.id,input,state:next,id:digest(next) };
     const bytes = Buffer.from(codec.seal(JSON.stringify(record),'panel/'+seq));
     log.append(head,{ body:saveBlob(file,bytes) });
     return next.forecasts;
   }
   function verify() {
-    let state,seq=0;
+    let state,seq=0,version=1;
     for (const row of log.chronological()) {
       const record = read(row);
       check(record.seq === ++seq);
-      state = advance(state,record.input,adapter,scope);
+      check(record.version>=version);
+      version=record.version;
+      // Earlier sealed states are checkpoints under the old search protocol.
+      state = version===1 ? record.state : advance(state,record.input,adapter,scope);
       check(digest(state) === record.id);
     }
     return seq;

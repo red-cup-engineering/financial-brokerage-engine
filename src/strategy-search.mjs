@@ -1,3 +1,5 @@
+import { synthesizeRegressionProgram } from '@red-cup-engineering/strategy-program-synthesis-work-lot-service/regression-program';
+import { predictRegressionTree } from '@red-cup-engineering/computer-inference-engine/regression-tree';
 import { successor } from './campaign.mjs';
 import { digest, fit, unit } from './experiment.mjs';
 
@@ -35,6 +37,7 @@ function* grammar(stream) {
 const vector = (model,x) => [1,...terms(model.rule,x).map((v,i) =>
   Math.max(-4,Math.min(4,(v-model.center[i])/model.scale[i])))];
 export function estimate(model,x) {
+  if (model.program) return predictRegressionTree(model.program.tree,x.slice(1));
   const values = vector(model,x);
   return model.weights.reduce((s,w,i) => s + w * values[i],0);
 }
@@ -78,15 +81,36 @@ function simulate(model,rows,policy) {
   const value=mean(slots.map(r=>r.invest ? r.net-(r.stress ?? r.hurdle/policy.multiple) : 0));
   return { excess:value-Math.max(0,mean(panel.map(r=>r.net))), traded:slots.some(r=>r.invest) };
 }
-export function propose(stream,groups,recent,trigger,policy) {
+// Reserve the last third of discovery groups for comparing rules. Keep
+// the learned splits frozen even if the candidate wins that screen.
+export function synthesize(stream,groups,recent,trigger,generation) {
+  const names=features[stream];
+  const cut=Math.floor(groups.length*2/3);
+  if (stream==='margins' || cut<4) return null;
+  const sample=groups.slice(0,cut).map(g=>({at:g.at,
+    rows:g.rows.map(([x,y])=>({x:x.slice(1,names.length+1),y}))}));
+  if (sample.reduce((n,g)=>n+g.rows.length,0)<8) return null;
+  const depth=trigger==='unstable' ? 1 : trigger==='idle' || trigger==='costs' ? 3 : 2;
+  const program=synthesizeRegressionProgram({subject:stream,features:names,groups:sample,
+    failures:[{trigger,recent}],incumbent:recent.at(-1) ?? null,generation,depth,
+    tests:['Reject a rule that loses after stressed fees','Reject a rule that fails to beat cash and the panel']});
+  if (!program) return null;
+  return {rule:{form:'tree',name:'Tree on '+names[program.tree.feature]+' · '+program.program.slice(-9),
+    i:program.tree.feature+1,daily:stream==='daily'},program};
+}
+
+export function propose(stream,groups,recent,trigger,policy,generation=1) {
   const forecast = stream === 'margins';
   const cut = Math.floor(groups.length*2/3);
   const training = groups.slice(0,cut).flatMap(g => g.rows);
   const evaluation = groups.slice(cut);
   const board = [];
-  for (const rule of grammar(stream)) {
+  const learned=synthesize(stream,groups,recent,trigger,generation);
+  const rules=[...grammar(stream)];
+  if (learned) rules.push(learned.rule);
+  for (const rule of rules) {
     if (stream==='daily') rule.daily=true;
-    const model = train(rule,training);
+    const model = rule===learned?.rule ? learned : train(rule,training);
     if (!model) continue;
     if (policy) {
       for (const multiple of [1,2]) {
@@ -94,7 +118,7 @@ export function propose(stream,groups,recent,trigger,policy) {
         const scores=trials.map(t=>t.excess);
         board.push({ rule,multiple,score:mean(scores),worst:Math.min(...scores),
           traded:trials.filter(t=>t.traded).length,repeated:recent.includes(rule.name),
-          responsive:trigger==='idle' ? rule.form==='interaction' || rule.form==='curve' : true });
+          responsive:trigger==='idle' ? ['interaction','curve','tree'].includes(rule.form) : true });
       }
       continue;
     }
@@ -105,8 +129,8 @@ export function propose(stream,groups,recent,trigger,policy) {
     // Following an unstable result, rank by worst period. After a cost
     // failure prefer models explicitly conditioning on spread.
     const responsive = trigger === 'costs' ? rule.i === 2 || rule.j === 2 :
-      trigger === 'idle' ? rule.form === 'interaction' || rule.form === 'curve' :
-      trigger === 'unstable' ? rule.form === 'linear' || rule.form === 'joint' : true;
+      trigger === 'idle' ? ['interaction','curve','tree'].includes(rule.form) :
+      trigger === 'unstable' ? ['linear','joint','tree'].includes(rule.form) : true;
     board.push({ rule,score,worst,repeated,responsive });
   }
   board.sort((a,b) => Number(a.repeated)-Number(b.repeated) ||
@@ -114,7 +138,10 @@ export function propose(stream,groups,recent,trigger,policy) {
     (trigger === 'unstable' ? b.worst-a.worst : b.score-a.score) || b.score-a.score);
   const first = board[0];
   if (!first || first.repeated) return null;
-  return { model:train(first.rule,groups.flatMap(g => g.rows)), board,
+  const selected=first.rule===learned?.rule;
+  return { model:selected ? learned : train(first.rule,groups.flatMap(g => g.rows)), board,
+    ...(learned && { synthesis:{ ...learned.program,selected,
+      score:board.find(row=>row.rule===learned.rule).score } }),
     ...(policy && { multiple:first.multiple }),
     screen:policy ? 'Stressed slot return over cash and equal weight' : stream==='daily' ? 'Top fifth stressed price return vs cash and equal weight' : forecast ? 'Reduction in squared error versus zero' : 'Top fifth net return less spread and positive average return',
     split:groups[cut-1].at, evidence:digest(groups) };
@@ -155,7 +182,7 @@ export function register(search,at,source) {
   }
   const parent = search.history.at(-1);
   const recent = search.history.slice(-Math.max(1,search.attempts % design.budget)).map(h => h.name);
-  const proposal = propose(search.stream,groups,recent,search.trigger);
+  const proposal = propose(search.stream,groups,recent,search.trigger,undefined,search.attempts+1);
   if (!proposal) {
     search.action = 'Wait for variation in new discovery data';
     return;

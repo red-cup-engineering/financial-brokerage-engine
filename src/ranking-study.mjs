@@ -1,5 +1,6 @@
 import { digest } from './experiment.mjs';
-import { propose, shortlist } from './strategy-search.mjs';
+import { discoveryAllocation } from './allocation.mjs';
+import { propose, shortlist, synthesize } from './strategy-search.mjs';
 
 // Prices and fees are integers in the same units. Returns and weights
 // are estimates. A rank is a simulated choice, never an order forecast.
@@ -33,17 +34,50 @@ export function startRanking(stream) {
     history:[],training:[],active:null,pending:null,trigger:'initial' };
 }
 
+// Fit only on closed discovery groups. The final third supplies a later
+// cost screen and stake history. Never revise the active trial or backdate
+// a new challenge onto an existing entry. This portfolio has no order port.
+export function refreshChallenger(s,at) {
+  if (!s || s.training.length<6 || s.active?.phase==='holdout') {
+    if (s) delete s.challenger;
+    return;
+  }
+  const recent=s.history.slice(-4).map(h=>h.name);
+  const id=digest([1,s.stream,s.hold,s.training,s.trigger,recent,s.attempts]);
+  if (s.challenger?.id!==id) {
+    const model=synthesize(s.stream,s.training,recent,s.trigger,s.attempts+1);
+    if (!model) { delete s.challenger; return; }
+    const policy=allocation(s.stream);
+    const screen=s.training.slice(Math.floor(s.training.length*2/3)).map(group=>{
+      const rows=group.rows.map(([x,net,stress],i)=>({key:String(i),x,net,stress}));
+      const slots=shortlist(model,rows,policy);
+      const stressed=mean(slots.map(r=>r.invest ? r.net-(r.stress ?? r.hurdle) : 0));
+      return {at:group.at,stressed,benchmark:mean(rows.map(r=>r.net)),slots};
+    });
+    const returns=screen.map(g=>g.stressed);
+    const diagnostic=discoveryAllocation(screen.at(-1).slots,returns,id);
+    s.challenger={id,at,model,returns,diagnostic,screened:returns.length,
+      excess:mean(screen.map(r=>r.stressed-Math.max(0,r.benchmark)))};
+  }
+  const p=s.pending,c=s.challenger;
+  if (!p || p.step!==0 || !p.forward || p.challenge || p.received<at) return;
+  const slots=shortlist(c.model,p.rows.map(({key,x,symbol})=>({key,x,symbol})),allocation(s.stream));
+  const plan=discoveryAllocation(slots,c.returns,id);
+  p.challenge={id,at,program:c.model.program.program,cash:plan.cash,
+    positions:slots.map(({key,symbol,value},i)=>({key,symbol,value,weight:plan.weights[i]}))};
+}
+
 function launch(s,frame) {
   if (s.active || s.training.length<6) return;
   const prior = s.history.at(-1);
   const choice = propose(s.stream,s.training,s.history.slice(-4).map(h=>h.name),s.trigger,
-    allocation(s.stream));
+    allocation(s.stream),s.attempts+1);
   if (!choice) return;
   const { model,board,evidence,split } = choice;
   const number = ++s.attempts;
   s.screened+=board.length;
   const id=digest([s.version,s.stream,number,frame.id,evidence,model,s.hold,choice.multiple]);
-  s.active={ id,number,multiple:choice.multiple,hold:s.hold,parent:prior?.id ?? null,trigger:s.trigger,model,registered:frame.at,
+  s.active={ id,number,...(choice.synthesis && {synthesis:choice.synthesis}),multiple:choice.multiple,hold:s.hold,parent:prior?.id ?? null,trigger:s.trigger,model,registered:frame.at,
     source:frame.id,received:frame.received,evidence,split,phase:'validation',results:[],
     alternatives:board.slice(0,4).map(({rule,score,multiple})=>({ name:rule.name,score,multiple })) };
 }
@@ -90,22 +124,34 @@ function assess(s,result) {
 
 function finish(s,frame,quotes,plan) {
   const p=s.pending, daily=plans[s.stream]===dailyPlan, examples=[], selected=[], control=[];
+  const weights=new Map(p.challenge?.positions.map(r=>[r.key,r.weight]));
+  let challengeNet=0,challengeStress=0,missingWeight=false;
   let missing=0;
   for (const row of p.rows) {
     const exit=quotes.get(row.key);
     const ratio=exit && row.entry ? (exit.bid-exit.fee)/row.entry : null;
     // Check all legs of the path, including a potential split before entry.
     if (!Number.isFinite(ratio) || (daily && (ratio<0.7 || ratio>1.3))) {
+      if (weights.get(row.key)>0) missingWeight=true;
       if (row.pick) missing++;
       continue;
     }
     const net=ratio-1-plan.cost;
     control.push(net);
     const stress=daily ? plan.extra : plan.extra/row.entry;
+    const weight=weights.get(row.key) ?? 0;
+    challengeNet+=weight*net;
+    challengeStress+=weight*(net-stress);
     examples.push([row.x,net,stress]);
     if (row.pick) selected.push([net,net-stress,row.invest]);
   }
   const gap=control.length < Math.max(12,p.rows.length*0.85);
+  if (p.challenge) {
+    const measured=!gap && !missingWeight && p.forward && !frame.historical && p.entryAt>p.challenge.at;
+    s.challengeResult={id:p.challenge.id,program:p.challenge.program,at:frame.at,
+      measured,cash:p.challenge.cash,net:measured ? challengeNet : null,stress:measured ? challengeStress : null,
+      benchmark:measured ? mean(control) : null};
+  }
   if (gap || missing) s.gaps++;
   if (!gap && s.active?.phase!=='holdout') {
     const n=Math.min(examples.length,96);
@@ -244,7 +290,7 @@ export function rankingReport(s) {
     active:active && { ...active,results:undefined,progress:active.results.length,
       attemptsForward:active.results.filter(r=>r.attempted ?? r.forward).length,
       completedForward:active.results.filter(r=>r.forward && !r.missing).length },
-    pending:pending && { at:pending.at,received:pending.received,count:pending.rows.length,step,
+    pending:pending && { challenge:pending.challenge,at:pending.at,received:pending.received,count:pending.rows.length,step,
       selected:active?.multiple ? pending.slots.filter(r=>r.invest).length : pending.picks.length,
       examples:(active?.multiple ? pending.slots.filter(r=>r.invest).map(r=>r.symbol) : pending.picks).slice(0,6),
       ...(pending.slots && { slots:pending.slots }) },

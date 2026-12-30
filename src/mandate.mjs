@@ -1,3 +1,4 @@
+import { sizeTargets } from './allocation.mjs';
 import { digest, protocol, unit } from './experiment.mjs';
 import { journal, saveBlob, readBlob } from './journal.mjs';
 
@@ -41,7 +42,7 @@ export function statement({ cash, positions, orders, at, partial }) {
 // broker effects consume all entry capacity. Limit loss as if the entire
 // purchase could be lost, including the estimated entry fee.
 export function decidePortfolio({ scope, venue, snapshot, revision, grant, orders, forecasts, now, blocked }) {
-  const base = { version:1, at:now, scope, venue, environment:snapshot.environment, revision,
+  const base = { version:2, at:now, scope, venue, environment:snapshot.environment, revision,
     mandate:grant?.id ?? null, realized:orders.realized, next:now+300000, alternatives:[] };
   function finish(reason, target=null) {
     const record = { ...base, reason,target };
@@ -55,7 +56,7 @@ export function decidePortfolio({ scope, venue, snapshot, revision, grant, order
   const remaining = Math.max(0,grant.loss + Math.min(0,Math.round(orders.realized*unit)));
   const budget = Math.min(remaining,grant.capital,reading.cash);
   base.available = budget;
-  let best = null;
+  const rows=[];
   for (const f of forecasts) {
     if (!f || !grant.horizons.includes(f.horizon) || ![scope,'public'].includes(f.audience) ||
         f.at < grant.at || f.at > now || now >= f.expires || f.expires > f.at + protocol.maxQuoteAge ||
@@ -63,13 +64,21 @@ export function decidePortfolio({ scope, venue, snapshot, revision, grant, order
         !Number.isSafeInteger(f.fee) || f.fee < 0 || !(f.uncertainty >= 0) ||
         !positive(f.at) || !positive(f.expires) || !positive(f.exitAt) || !f.source || !f.trial || !f.rule || !f.group) continue;
     const cost = f.limit + f.fee;
-    const quantity = Math.min(grant.units,f.capacity,Math.floor(budget/cost));
+    if (!positive(cost) || !Number.isFinite(f.edge) || !Number.isFinite(f.uncertainty)) continue;
     const margin = f.edge - (grant.goal === 'conservative' ? 2 : 1)*f.uncertainty;
-    const value = margin * quantity * (f.horizon === 'binary' ? unit : f.limit);
-    if (!Number.isFinite(value)) continue;
-    base.alternatives.push({ trial:f.trial,symbol:f.symbol,margin,quantity });
-    if (value > 0 && (!best || value > best.value))
-      best = { forecast:f, quantity, cost:quantity*cost, value };
+    const scale=f.horizon==='binary' ? unit/cost : 1;
+    if (!Number.isFinite(margin*scale) || !Number.isFinite(f.uncertainty*scale)) continue;
+    rows.push({forecast:f,margin,cost,rate:margin*scale,risk:f.uncertainty*scale});
+  }
+  base.allocation='long-only-v2';
+  base.alternatives=sizeTargets(rows,grant,Math.min(grant.capital,reading.cash),budget);
+  let best=null;
+  for (const [i,target] of base.alternatives.entries()) {
+    const {forecast,cost,rate}=rows[i];
+    const {quantity}=target;
+    const value=rate*quantity*cost;
+    if (value>0 && Number.isFinite(value) && (!best || value>best.value))
+      best={forecast,quantity,cost:quantity*cost,value};
   }
   return best ? finish('Enter within mandate',best) : finish(base.alternatives.length ?
     'Hold cash · risk or uncertainty exceeds advantage' : 'Hold cash · waiting for eligible evidence');

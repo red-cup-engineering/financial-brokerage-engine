@@ -19,8 +19,8 @@ function ready(stream='crypto') {
 test('reproducible discovery uses only the appropriate signal vocabulary and freezes later predictions', () => {
   const s = ready();
   assert.deepEqual(s,ready());
-  assert.equal(s.active.board.length,12);
-  assert.equal(ready('contracts').active.board.length,20);
+  assert.equal(s.active.board.length,13);
+  assert.equal(ready('contracts').active.board.length,21);
   assert.notEqual(ready('stocks').active.id,ready('contracts').active.id);
   assert.ok(!JSON.stringify(s.active).includes('margin forecast'));
   assert.ok(!propose('crypto',s.groups.map(g => ({ ...g,rows:rows.map(() => rows[0]) })),[],'initial'));
@@ -80,4 +80,20 @@ test('feed failures trigger recovery, a failed holdout is retired and a survivor
     for (let i=0;i<8;i++) close(s);
     assert.equal(s.active.parent,s.history[0].id);
   }
+});
+
+for (const stream of ['stocks','contracts']) test(stream+' selects a synthesized rule without learning the screen outcomes',()=>{
+  const groups=Array.from({length:9},(_,at)=>({at:at+1,rows:Array.from({length:20},(_,i)=>
+    [[1,i/20,0.001,0,0.5],i>=2 && i<6 ? 0.12 : -0.02])}));
+  const trial=propose(stream,groups,[],'initial');
+  assert.equal(trial.synthesis.selected,true);
+  assert.equal(trial.model.program.through,6);
+  assert.ok(estimate(trial.model,groups[0].rows[2][0])>0.11);
+  assert.ok(estimate(trial.model,groups[0].rows[1][0])<0);
+  for (const g of groups.slice(6)) for (const row of g.rows) row[1]*=-1;
+  const inverted=propose(stream,groups,[],'initial');
+  assert.equal(inverted.synthesis.call,trial.synthesis.call);
+  assert.equal(inverted.synthesis.program,trial.synthesis.program);
+  assert.equal(inverted.synthesis.selected,false);
+  assert.ok(inverted.synthesis.score<0);
 });
