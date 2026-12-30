@@ -14,7 +14,7 @@ function head(log,stream,spec,pointer) {
   const event = JSON.parse(readBlob(log.root,row.record));
   const state = JSON.parse(readBlob(log.root,row.state));
   check(event.seq === row.seq && event.stream === stream && event.after === digest(state),'research-head-mismatch');
-  return { seq:row.seq,id:row.record,state };
+  return { seq:row.seq,id:row.record,state,captureVersion:event.captureVersion ?? 1 };
 }
 const streamId = (scope, spec) => digest([scope, spec, protocol]);
 
@@ -39,6 +39,7 @@ export async function researchTick({ file, scope, adapter, secret, universe, clo
   const stream = streamId(scope,spec), log = journal(file,'research-event',stream);
   const pointer = log.current();
   const before = head(log,stream,spec,pointer);
+  check(!before.seq || before.captureVersion <= (adapter.captureVersion ?? 1),'invalid-capture-version');
   const startedAt = clock();
   if (before.seq && startedAt - before.state.at < cadence) return summary(before.state, spec);
   const pages = [], bodies = new Map();
@@ -74,7 +75,7 @@ export async function researchTick({ file, scope, adapter, secret, universe, clo
   }
   let frame, state, failure;
   try {
-    frame = await adapter.collect({ read, startedAt, captureVersion:adapter.captureVersion, universe, pending: structuredClone(before.state.pending),
+    frame = await adapter.collect({ read, startedAt, universe, pending: structuredClone(before.state.pending),
       lastGroup: before.state.lastGroup, environment: secret?.environment });
     frame = withEvidence(JSON.parse(JSON.stringify(frame)),await classify(frame.documents,{ model:inferenceModel }));
   } catch {
@@ -119,7 +120,7 @@ export async function verifyResearch({ file, scope, adapter, environment }) {
   const pointer = log.current();
 
   const rows = log.chronological(pointer);
-  let previous = null, state = initialState(spec), seq = 0;
+  let previous = null, state = initialState(spec), seq = 0, currentCapture = false;
   for (const row of rows) {
     const event = JSON.parse(readBlob(file,row.record));
     check(event.previous === previous && event.stream === stream &&
@@ -129,8 +130,16 @@ export async function verifyResearch({ file, scope, adapter, environment }) {
       check(p.receivedAt <= event.at, 'source-mismatch');
       return { ...p, bytes };
     });
-    if (!event.failure) {
-      const frame = await adapter.collect({ startedAt: event.startedAt, captureVersion:event.captureVersion ?? 1, universe: event.universe, pending: structuredClone(state.pending),
+    // Older collectors sealed the frame under different admission rules.
+    // Always verify their bytes and reproduce the decision from that frame.
+    // After the first current capture, reject a downgrade.
+    const version=event.captureVersion ?? 1;
+    const current=adapter.captureVersion ?? 1;
+    check(Number.isSafeInteger(version) && version>0 && version<=current &&
+      (!currentCapture || version===current),'invalid-capture-version');
+    currentCapture=version===current;
+    if (!event.failure && currentCapture) {
+      const frame = await adapter.collect({ startedAt: event.startedAt, universe: event.universe, pending: structuredClone(state.pending),
         environment, lastGroup: state.lastGroup, read: async url => {
           const p = responses.shift();
           check(p?.url === new URL(url).href, 'request-mismatch');

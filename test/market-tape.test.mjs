@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { journal } from '../src/journal.mjs';
+import { journal, saveBlob } from '../src/journal.mjs';
 import { writeFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -20,7 +20,7 @@ test('independent source tape replays original time, retains last good catalog o
     async sample({ catalog, read }) { return { value: catalog.n + (await read('https://public.example/trades')).data.n }; },
     report: ({ state }) => state,
   };
-  const args = { adapter, file, clock: () => now, dataKey: 'never', dataSecret: 'sent',
+  const args = { adapter, file, clock: () => now, access:{ feeds:{} },
     fetchImpl: async (url, opts) => {
       assert.equal(opts.redirect,'error');
       assert.equal(opts.method,'GET');
@@ -38,6 +38,29 @@ test('independent source tape replays original time, retains last good catalog o
   const id = journal(file,'market-event').newest().next().value.record;
   writeFileSync(join(file,'blobs',id.slice(0,2),id+'.gz'),gzipSync('{}'));
   await assert.rejects(verifyTape(args), /corrupt-blob/);
+});
+
+test('a sealed checkpoint supplies the catalog for the current method and remains verifiable', async t => {
+  const file=mkdtempSync(join(tmpdir(),'checkpoint-'));
+  t.after(()=>rmSync(file,{recursive:true,force:true}));
+  const tape=journal(file,'market-event');
+  const save=value=>saveBlob(file,Buffer.from(JSON.stringify(value)));
+  const source=save({value:7});
+  const record=save({version:10,venue:'study',seq:1,previous:null,at:1,time:2,discovery:2,
+    catalog:save({n:7}),job:'discover',pages:[{id:source,sent:1,at:2}]});
+  tape.append(tape.current(),{record});
+  const adapter={id:'study',origins:['https://public.example'],refresh:10000,
+    async sample({catalog,read}) { return {value:catalog.n+(await read('https://public.example/data')).data}; },
+    report:({state})=>state};
+  const args={file,adapter,clock:()=>10,fetchImpl:async()=>Response.json(5)};
+  assert.equal((await runMarket(args)).value,12);
+  const result=await verifyTape(args);
+  assert.equal(result.seq,2);
+  assert.equal(result.archived,1);
+  assert.equal(result.pages,1);
+  await assert.rejects(verifyTape({file,adapter:{...adapter,id:'other'}}),/wrong-stream/);
+  writeFileSync(join(file,'blobs',source.slice(0,2),source+'.gz'),gzipSync('{}'));
+  await assert.rejects(verifyTape(args),/corrupt-blob/);
 });
 
 function panel(time, bid = 1000000) {
@@ -78,13 +101,13 @@ test('multi-instrument cohorts train only after close, enforce group and portfol
   assert.throws(() => tick(now),/clock/);
 });
 
-test('migration preserves the pending control, waits for future prices and replaces an idle rule autonomously', () => {
+test('restart preserves the pending control, waits for future prices and replaces an idle rule autonomously', () => {
   let state, now = 1000;
   const sample = (at,research={ stream:'contracts',seq:1 }) => {
     const quotes = panel(at).map((q,i) => ({ ...q,buySize:1+i }));
     return observe(state,quotes,at,true,research);
   };
-  // Build nine old groups since one event per panel is duplicated.
+  // Build nine groups since one event per panel is duplicated.
   for (let i=0;i<9;i++,now+=4000000) {
     state = sample(now);
     state = sample(now+300000);
@@ -139,7 +162,7 @@ test('replayed market research survives restarts and duplicate timer invocations
   assert.equal((await verifyTape(args)).id,last.id);
 });
 
-test('partial quotes can recover inside the deadline, and pre-registration controls never enter validation', () => {
+test('partial quotes can recover inside the deadline, and a restarted group closes once', () => {
   let state, now = 1000;
   const ctx = { stream:'crypto',seq:1 };
   const get = time => panel(time).map((q,i) => ({ ...q,buySize:i+1 }));
@@ -147,8 +170,7 @@ test('partial quotes can recover inside the deadline, and pre-registration contr
     for (const offset of [0,300000,3600001]) state = observe(state,get(now+offset),now+offset,true,ctx);
   }
   state = observe(state,get(now),now,true,ctx);
-  // A pending cohort from an older protocol can close but cannot validate.
-  state.pending.beforeTrial = true;
+  state = JSON.parse(JSON.stringify(state));
   const tick = (ms,n) => state = observe(state,get(now+ms).slice(0,n),now+ms,true,ctx);
   tick(300000,2);
   const id = state.search.active.id;
@@ -161,7 +183,7 @@ test('partial quotes can recover inside the deadline, and pre-registration contr
   assert.equal(state.pending,null);
   assert.equal(state.gaps,0);
   assert.equal(state.search.active.id,id);
-  assert.equal(state.search.active.validation.length,0);
+  assert.equal(state.search.active.validation.length,1);
   assert.equal(state.search.total,10);
 });
 

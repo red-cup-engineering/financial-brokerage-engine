@@ -1,22 +1,25 @@
 import { journal, readBlob, saveBlob } from './journal.mjs';
-import { renameSync, statfsSync, writeFileSync } from 'node:fs';
+import { statfsSync } from 'node:fs';
 import { setTimeout as wait } from 'node:timers/promises';
 
 const encode = value => Buffer.from(JSON.stringify(value));
 const check = (ok, error) => { if (!ok) throw new Error(error); };
 const MiB = 1048576;
+const format = 11;
 
 function load(tape,id) { return JSON.parse(readBlob(tape.root,id)); }
 function save(tape,bytes) { return saveBlob(tape.root,bytes); }
 function parse(tape,row,venue) {
   const r = load(tape,row.record);
-  check(r.seq === row.seq && r.venue === venue && [1,2,3,4,5,6,7,8,9,10].includes(r.version), 'wrong-stream');
+  check(r.seq === row.seq && r.venue === venue && Number.isSafeInteger(r.version) && r.version>0 && r.version<=format, 'wrong-stream');
   return r;
 }
 function head(tape,venue,pointer=tape.current()) {
   const row = tape.newest(pointer,1).next().value;
   if (!row) return { seq:0,id:null,time:0 };
-  return { ...parse(tape,row,venue), id:row.record };
+  const record=parse(tape,row,venue);
+  check(record.version>=10, 'unsupported-market-checkpoint');
+  return { ...record, id:row.record };
 }
 // A new study can learn from already-sealed captures. Anchor at the
 // parent record, never the current tape head, including during replay.
@@ -35,8 +38,8 @@ function* earlierSamples(tape,prev,disclosures=false) {
     id,time,pages,decode:page=>page.format==='bytes' ? readBlob(tape.root,page.id) : load(tape,page.id)
   };
 }
-function inputs(tape, prev, at, read, version = 10) {
-  return { at, read, earlierSamples:disclosures=>earlierSamples(tape,prev,disclosures), research:version >= 2 ? { seq:prev.seq+1, previous:prev.id, version } : undefined, catalog: prev.catalog ? load(tape, prev.catalog) : null,
+function inputs(tape, prev, at, read) {
+  return { at, read, earlierSamples:disclosures=>earlierSamples(tape,prev,disclosures), research:{ seq:prev.seq+1, previous:prev.id }, catalog: prev.catalog ? load(tape, prev.catalog) : null,
     state: prev.state ? load(tape, prev.state) : null };
 }
 function resource(adapter, value) {
@@ -54,11 +57,7 @@ function capture(adapter, ctx, pages, clock, tape, fetchImpl) {
     if (delay > 0 && fetchImpl === fetch) await wait(delay);
     last = Date.now();
     const headers = { Accept: format === 'bytes' ? '*/*' : 'application/json', 'User-Agent': url.hostname.endsWith('.sec.gov') ? '561 Group ASSIST ops@561.group' : 'ASSIST-Research/1.0' };
-    if (url.origin === 'https://data.alpaca.markets' && url.pathname.startsWith('/v2/stocks/')) {
-      check(ctx.dataKey && ctx.dataSecret, 'missing-deployment-feed');
-      headers['APCA-API-KEY-ID'] = ctx.dataKey;
-      headers['APCA-API-SECRET-KEY'] = ctx.dataSecret;
-    }
+    Object.assign(headers,ctx.access.headers?.(url));
     let response, sent;
     for (let attempt = 0; attempt < 5; attempt++) {
       sent = clock();
@@ -109,14 +108,14 @@ async function step(tape, adapter, job, ctx) {
   }
   try {
     const params = inputs(tape, prev, at, read);
-    const feeds = { equities: Boolean(ctx.dataKey && ctx.dataSecret) };
+    const feeds = ctx.access.feeds ?? {};
     const result = await adapter[job]({ ...params, feeds });
     check(result && pages.length, 'empty-publication');
     const time = clock();
     check(time >= at && pages.every(p => p.sent >= at && p.at <= time), 'invalid-receipt-time');
     const output = encode(result);
     const id = save(tape,output);
-    const record = encode({ version: 10, venue: adapter.id, job, seq: prev.seq + 1, previous: prev.id,
+    const record = encode({ version: format, venue: adapter.id, job, seq: prev.seq + 1, previous: prev.id,
       at, time, feeds, pages, discovery: job === 'discover' ? time : prev.discovery,
       sample: job === 'sample' ? time : prev.sample, catalog: job === 'discover' ? id : prev.catalog,
       state: job === 'sample' ? id : prev.state });
@@ -139,7 +138,7 @@ export async function verifyTape({ file, adapter }) {
     check(r.version >= (prev.version ?? 1) && r.previous === prev.id && r.seq === prev.seq + 1 && r.at >= prev.time && r.time >= r.at, 'chain-break');
     // Previous releases are immutable checkpoints. Their own binaries
     // reproduce those decisions. Verify every referenced object here too.
-    if (r.version < 3) {
+    if (r.version < format) {
       for (const page of r.pages) if (!page.failed) readBlob(tape.root,page.id);
       for (const id of [r.catalog,r.state]) if (id) readBlob(tape.root,id);
       archived++;
@@ -158,7 +157,7 @@ export async function verifyTape({ file, adapter }) {
       try { return { data: format === 'bytes' ? readBlob(tape.root,p.id) : load(tape,p.id), at: p.at, id: p.id }; }
       catch (err) { bad = true; throw err; }
     };
-    const result = await adapter[r.job]({ ...inputs(tape, prev, r.at, read, r.version), feeds: r.feeds });
+    const result = await adapter[r.job]({ ...inputs(tape, prev, r.at, read), feeds: r.feeds });
     const scan = r.job === 'discover', output = scan ? r.catalog : r.state;
     check(!bad && i === r.pages.length && encode(result).equals(readBlob(tape.root,output)) &&
       (scan ? r.state === prev.state && r.discovery === r.time && r.sample === prev.sample :
@@ -169,31 +168,18 @@ export async function verifyTape({ file, adapter }) {
   return { seq: prev.seq, archived, pages: count, id: prev.id };
 }
 
-export async function runMarket({ file, adapter, clock = Date.now, fetchImpl = fetch, dataKey, dataSecret }) {
+export async function runMarket({ file, adapter, clock = Date.now, fetchImpl = fetch, access = {} }) {
   const tape = journal(file,'market-event'), errors = [];
   const fs = statfsSync(file);
   // Leave room for the host and private account records even if retention
   // monitoring fails. Never silently drop evidence to make space.
   if (fs.bavail * fs.bsize < Math.min(3072 * MiB, fs.blocks * fs.bsize / 4)) errors.push({ job: 'storage', reason: 'insufficient-free-space' });
   else for (const job of ['discover', 'sample']) {
-    try { await step(tape, adapter, job, { clock, fetchImpl, dataKey, dataSecret }); }
+    try { await step(tape, adapter, job, { clock, fetchImpl, access }); }
     catch (err) { errors.push({ job, reason: err.message }); }
   }
   const h = head(tape, adapter.id);
   const report = adapter.report(inputs(tape, h, clock(), null));
-  return { venue: adapter.id, health:{ version:10, lowSpace:errors.some(e => e.job === 'storage'),
+  return { venue: adapter.id, health:{ version:h.version ?? format, lowSpace:errors.some(e => e.job === 'storage'),
     nextDue: (h.sample ?? clock()) + 300000, sourceErrors:errors.length }, seq: h.seq, id: h.id, discovery: h.discovery, sample: h.sample, errors, ...report };
-}
-
-export async function marketMain(adapter, argv = process.argv.slice(2)) {
-  const [mode, file, output] = argv;
-  if (mode === 'verify' && file) return console.log(JSON.stringify(await verifyTape({ file, adapter })));
-  check(mode === 'run' && file && output, 'expected-run-directory-and-report');
-  const report = await runMarket({ file, adapter, dataKey: process.env.ALPACA_DATA_KEY_ID,
-    dataSecret: process.env.ALPACA_DATA_SECRET_KEY });
-  const tmp = output + '.' + process.pid;
-  writeFileSync(tmp, encode(report), { mode: 0o640, flush: true });
-  renameSync(tmp, output);
-  console.log(JSON.stringify({ venue: report.venue, seq: report.seq, coverage: report.coverage, errors: report.errors }));
-  if (report.errors.length) process.exitCode = 1;
 }

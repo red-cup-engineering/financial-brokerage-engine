@@ -135,16 +135,6 @@ function learn(search,wave,rows) {
     rows:Array.from({ length:n },(_,i) => rows[Math.floor(i*rows.length/n)]) });
   if (groups.length > design.window) groups.shift();
 }
-export function importControls(search,waves,training) {
-  let offset = 0;
-  for (const w of waves) {
-    search.total++;
-    search.labels += w.count;
-    if (training.length) learn(search,w,training.slice(offset,offset+w.count).map(r => [r.x,r.target]));
-    offset += w.count;
-  }
-  if (training.length && training.length !== offset) throw Error('invalid-training-history');
-}
 function coverage(w) { return w.count / Math.max(1,w.count+w.missing); }
 const rationale = {
   initial:'Rank new rules on the later discovery groups',

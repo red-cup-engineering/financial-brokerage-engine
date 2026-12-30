@@ -97,6 +97,22 @@ test('two workers publish once and original bytes replay after restart, with tam
   await assert.rejects(verifyResearch(args), /corrupt-blob/);
   assert.throws(() => researchReport(args), /corrupt-blob/);
 });
+test('checkpoint decisions replay without an old collector and capture rules cannot regress',async t=>{
+  const args={...fixture(t),cadence:0};
+  await researchTick(args);
+  let reads=0;
+  const adapter={...args.adapter,captureVersion:2,async collect(input) {
+    reads++;
+    return args.adapter.collect(input);
+  }};
+  await researchTick({...args,adapter});
+  assert.equal((await verifyResearch({...args,adapter})).seq,2);
+  assert.equal(reads,2);
+  await assert.rejects(verifyResearch(args),/invalid-capture-version/);
+  await assert.rejects(researchTick(args),/invalid-capture-version/);
+  assert.equal(researchReport(args).seq,2);
+});
+
 test('revocation during collection blocks publication and secrets never follow redirects', async t => {
   const args = fixture(t);
   let revoked = false;

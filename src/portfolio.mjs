@@ -2,7 +2,7 @@ import { validatedForecast } from './campaign.mjs';
 import { digest, protocol, unit } from './experiment.mjs';
 import { openBooks, transition, reservedCash } from './order-book.mjs';
 
-import { startSearch, importControls, register, closeGroup, estimate as predict, searchReport } from './strategy-search.mjs';
+import { startSearch, closeGroup, estimate as predict, searchReport } from './strategy-search.mjs';
 
 const minute = 60000;
 const valid = q => typeof q.symbol === 'string' && /^[A-Z0-9.-]{1,96}$/u.test(q.symbol) &&
@@ -27,8 +27,8 @@ function performance(waves) {
 // independent positions. Realized cash, training labels and mark gaps differ.
 export function observe(prior, quotes, at, allowEntry = true, research) {
   if (!research?.stream) throw Error('missing-research-stream');
-  const state = prior ? structuredClone(prior) : { book: openBooks(10000 * unit), waves: [], training: [],
-    weights: null, pending: null, last: {}, reason: 'Waiting for a complete book', gaps: 0 };
+  const state = prior ? structuredClone(prior) : { book: openBooks(10000 * unit), search:startSearch(research.stream),
+    pending: null, last: {}, reason: 'Waiting for a complete book', gaps: 0 };
   if (!Number.isSafeInteger(at) || at < (state.at ?? 0)) throw Error('portfolio-clock');
   state.at = at;
   state.forecasts = [];
@@ -45,31 +45,8 @@ export function observe(prior, quotes, at, allowEntry = true, research) {
   };
   const decide = reason => { state.reason = reason; return state; };
   const pending = state.pending;
-  if (state.search && state.search.stream !== research?.stream) throw Error('research-stream-mismatch');
-  if (state.search && !state.search.registryVersion) {
-    // Validation recorded against the old retrospective comparator cannot
-    // qualify a strategy under the prospective mandate protocol.
-    const previous = state.search;
-    state.search = { ...startSearch(research.stream),total:previous.total,labels:previous.labels,
-      attempts:previous.attempts,screened:previous.screened,history:previous.history,
-      retiredTrial:previous.active?.id ?? null };
-    if (pending) pending.beforeTrial = true;
-  }
-  if (!state.search) {
-    state.search = startSearch(research.stream);
-    importControls(state.search,state.waves,state.training);
-    state.waves = [];
-    state.training = [];
-    state.weights = null;
-    register(state.search,at,research);
-    if (state.search.active) {
-      if (!pending) return decide('Registered a frozen hypothesis');
-      // The pre-upgrade group was decided before registration. It cannot
-      // count toward validation, even if its exit price is still unknown.
-      pending.beforeTrial = true;
-    }
-  }
   const search = state.search;
+  if (search?.stream !== research.stream || search.registryVersion !== 2) throw Error('research-stream-mismatch');
   if (pending) {
     const entry = !pending.entered;
     const cutoff = entry ? pending.at : pending.exit;
@@ -80,7 +57,7 @@ export function observe(prior, quotes, at, allowEntry = true, research) {
       const usable = q && q.group === row.group && q.rule === row.rule && q.time > cutoff;
       // An absent or stale quote may recover on the next timer. A real
       // adverse quote still cancels a limit on its first eligible check.
-      if (search && !usable && at - cutoff < model.delay) continue;
+      if (!usable && at - cutoff < model.delay) continue;
       if (entry) {
         const late = at - cutoff > model.delay;
         if (row.selected && (late || !usable || q.ask > row.limit || q.fee > row.fee)) {
@@ -100,7 +77,7 @@ export function observe(prior, quotes, at, allowEntry = true, research) {
         if (!usable) {
           row.gap = true;
           if (!row.filled) row.done = true;
-          else if (research.version >= 4 && at - cutoff >= model.delay) {
+          else if (at - cutoff >= model.delay) {
             // Charge a full loss to simulated capital without creating a
             // tradable label. Never apply this convention to a broker fill.
             emit({ type:'settlement', id:row.id+':quarantine', symbol:row.symbol,price:0 });
@@ -122,8 +99,8 @@ export function observe(prior, quotes, at, allowEntry = true, research) {
         row.done = true;
       }
     }
-    if (search && entry && pending.rows.some(r => !r.done && !r.entry)) return decide('Awaiting fresh entry prices');
-    if (search && !entry && at - cutoff < model.delay && pending.rows.some(r => !r.done))
+    if (entry && pending.rows.some(r => !r.done && !r.entry)) return decide('Awaiting fresh entry prices');
+    if (!entry && at - cutoff < model.delay && pending.rows.some(r => !r.done))
       return decide('Awaiting fresh exit prices');
     if (entry) { pending.entered = true; return decide('Entry check complete'); }
     if (pending.rows.some(r => !r.done)) return decide('Unpriced holding · new entries blocked');
@@ -139,11 +116,6 @@ export function observe(prior, quotes, at, allowEntry = true, research) {
       mse: rows.length ? mean(rows.map(r => ((r.estimate ?? 0)-r.net/r.entry)**2)) : null };
     state.pending = null;
     wave.selectedGap = pending.rows.some(r => r.selected && r.gap);
-    if (pending.beforeTrial) {
-      search.total++;
-      search.labels += wave.count;
-      return decide('Closed the pre-registration control group');
-    }
     const previous = search.active?.id;
     closeGroup(search,wave,rows.filter(r => r.fillable).map(r => [r.x,r.net/r.entry]),research);
     if (previous !== search.active?.id && !Object.keys(state.book.holdings).length && !reservedCash(state.book)) {
@@ -157,14 +129,14 @@ export function observe(prior, quotes, at, allowEntry = true, research) {
   if (!allowEntry || fresh.size < 3) return decide('Waiting for eligible observations');
   const rows = [], groups = new Set(), marks = {};
   for (const q of fresh.values()) {
-    if (search?.active && q.time <= search.active.at) continue;
+    if (search.active && q.time <= search.active.at) continue;
     if (groups.has(q.group)) continue;
     groups.add(q.group);
     const mid = (q.ask + q.bid) / 2, priorMark = state.last[q.symbol];
     const move = priorMark && at - priorMark.at < 2 * model.horizon && priorMark.rule === q.rule ? mid / priorMark.mid - 1 : 0;
     const x = [1, (q.buySize - q.sellSize) / (q.buySize + q.sellSize), (q.ask - q.bid) / mid,
       Math.max(-1,Math.min(1,move)), Math.max(-1,Math.min(1,q.signal))];
-    const estimate = search?.active ? predict(search.active.model,x) : null;
+    const estimate = search.active ? predict(search.active.model,x) : null;
     marks[q.symbol] = { at, mid, rule: q.rule };
     rows.push({ id: digest([q.symbol,q.rule,at]), symbol: q.symbol, rule: q.rule, group: q.group, sector: q.sector,
       x, estimate, limit: q.ask, fee: q.fee, time: q.time });
@@ -194,7 +166,7 @@ export function observe(prior, quotes, at, allowEntry = true, research) {
     sectors.set(r.sector,(sectors.get(r.sector) ?? 0) + 1);
     count++;
     r.selected = true;
-    if (search?.active?.phase === 'eligible') {
+    if (search.active?.phase === 'eligible') {
       const q = fresh.get(r.symbol);
       const forecast = validatedForecast({ ...r, trial:search.active.id,source:research.previous,
         at, expires:q.time + model.maxAge, exitAt:at + model.horizon, edge:r.estimate,
@@ -209,12 +181,12 @@ export function observe(prior, quotes, at, allowEntry = true, research) {
 
 export function portfolioReport(state) {
   if (!state) return null;
-  const { book, waves, pending, search } = state;
-  return { at: state.at, decision: state.reason, available: state.available, cohorts: search?.total ?? waves.length,
-    observations: search?.labels ?? waves.reduce((n,w) => n + w.count, 0), gaps: state.gaps,
+  const { book, pending, search } = state;
+  return { at: state.at, decision: state.reason, available: state.available, cohorts: search.total,
+    observations: search.labels, gaps: state.gaps,
     exposure: reservedCash(book) / unit, positions: Object.keys(book.holdings).length,
-    cash: book.cash / unit, pnl: book.pnl / unit, fees: book.fees / unit, weights: state.weights,
-    validation: performance(search?.active?.validation ?? []),
-    quarantine:state.quarantine, forecasts:state.forecasts ?? [], research: search && searchReport(search),
+    cash: book.cash / unit, pnl: book.pnl / unit, fees: book.fees / unit,
+    validation: performance(search.active?.validation ?? []),
+    quarantine:state.quarantine, forecasts:state.forecasts ?? [], research: searchReport(search),
     orders: pending?.rows.filter(r => r.selected).map(r => r.symbol) ?? [] };
 }

@@ -1,7 +1,7 @@
 # Financial brokerage engine
 
-This engine supplies shared financial behavior to Kalshi ASSIST and
-Alpaca ASSIST. Its purpose is to make decisions reproducible, portfolio
+ASSIST uses these rules for the Kalshi and Alpaca configurations.
+This engine makes decisions reproducible, portfolio
 accounting consistent and each external action attributable to the
 authority under which it occurred.
 

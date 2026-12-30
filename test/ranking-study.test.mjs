@@ -10,7 +10,7 @@ for (const stream of ['daily','books']) {
       return { symbol:'Q'+j,key:'v1/'+j,bid:price,ask:price+(daily ? 0 : 10000),
         feature:j/32,fee:daily ? 0 : 30000 };
     }) });
-  test(stream+' freezes a rule, takes the later price and generates a distinct replacement after costs',()=>{
+  test(stream+' freezes a rule, takes the later price and generates a distinct replacement after inactivity',()=>{
     let s=startRanking(stream),first;
     for(let i=1;i<=90 && !s.history.length;i++) {
       const f=frame(i);
@@ -22,7 +22,7 @@ for (const stream of ['daily','books']) {
       rankFrame(s,f);
       assert.equal(JSON.stringify(s),copy);
     }
-    assert.equal(s.history[0].verdict,'costs');
+    assert.equal(s.history[0].verdict,'idle');
     assert.equal(s.history[0].score.groups,6);
     assert.equal(s.active.parent,first.id);
     assert.notEqual(s.active.model.rule.name,first.model.rule.name);
@@ -63,10 +63,10 @@ for (const stream of ['daily','books','issuers']) {
     }) });
   function frozen() {
     const s=startRanking(stream);
-    rankFrame(s,frame(1),3);
+    rankFrame(s,frame(1));
     s.active={ id:'hand',phase:'validation',number:1,multiple:1,results:[],
       model:{ rule:{ name:'test',i:1,form:'linear' },center:[0],scale:[1],weights:[0,0.05] } };
-    rankFrame(s,frame(2),3);
+    rankFrame(s,frame(2));
     return s;
   }
   test(stream+' keeps rejected slots in cash and scores the whole basket at delayed prices',()=>{
@@ -81,7 +81,7 @@ for (const stream of ['daily','books','issuers']) {
       if (i===end) for (const q of f.rows.slice(0,2)) q.bid=q.ask=daily ? 11000 : 510000;
       s=JSON.parse(JSON.stringify(s));
       assert.deepEqual(s.pending.slots,slots);
-      rankFrame(s,f,3);
+      rankFrame(s,f);
     }
     const pair=s.last.pair;
     assert.ok(s.last.forward);
@@ -97,8 +97,8 @@ for (const stream of ['daily','books','issuers']) {
     const s=frozen(),f=frame(3);
     const rejected=s.pending.slots.find(r=>!r.invest);
     f.rows=f.rows.filter(q=>q.symbol!==rejected.symbol);
-    rankFrame(s,f,3);
-    for(let i=4;i<=(daily ? 5 : 4);i++) rankFrame(s,frame(i),3);
+    rankFrame(s,f);
+    for(let i=4;i<=(daily ? 5 : 4);i++) rankFrame(s,frame(i));
     assert.equal(s.last.pair.forcedStress,null);
     assert.equal(s.last.pair.stress,null);
     assert.equal(s.last.forward,false);
@@ -109,7 +109,7 @@ for (const stream of ['daily','books','issuers']) {
     for(let i=1;i<100 && s.history.length<2;i++) {
       const f=frame(i);
       f.rows.forEach((q,j)=>{q.bid+=100*j;q.ask+=100*j;});
-      rankFrame(s,f,3);
+      rankFrame(s,f);
     }
     assert.deepEqual(s.history.map(h=>h.verdict),['idle','idle']);
     assert.notEqual(s.history[0].name,s.history[1].name);
@@ -118,17 +118,20 @@ for (const stream of ['daily','books','issuers']) {
     assert.equal(s.hold,3);
     assert.equal(s.training.length,0);
   });
-  if (stream!=='issuers') test(stream+' honors the old trial and sealed selection across the upgrade',()=>{
+  if (stream!=='issuers') test(stream+' resumes a checkpoint with an outstanding mandatory basket',()=>{
     const s=startRanking(stream);
     let i=0;
-    while(!s.active && i<40) rankFrame(s,frame(++i),2);
+    while(!s.active && i<40) rankFrame(s,frame(++i));
+    // Values saved before cash comparisons were registered.
+    delete s.active.multiple;
+    delete s.pending.slots;
     const trial=structuredClone(s.active), picks=s.pending.picks;
     assert.ok(picks.length);
-    while(!s.last && i<50) rankFrame(s,frame(++i),3);
+    while(!s.last && i<50) rankFrame(s,frame(++i));
     assert.deepEqual(s.last.symbols,picks);
     assert.equal(s.last.pair,undefined);
     assert.deepEqual(s.active.model,trial.model);
-    while(!s.last.pair && i<60) rankFrame(s,frame(++i),3);
+    while(!s.last.pair && i<60) rankFrame(s,frame(++i));
     assert.equal(s.last.net,s.last.pair.forcedNet);
     assert.equal(s.last.pair.net,0);
   });
@@ -141,18 +144,18 @@ test('a projected YES profit must fit under the payout at the observed ask',()=>
     })});
   for (const multiple of [1,2]) {
     const s=startRanking('books');
-    rankFrame(s,frame(1),4);
+    rankFrame(s,frame(1));
     s.active={ id:'bounded',number:1,bounded:true,multiple,phase:'validation',results:[],
       model:{rule:{i:1,form:'linear'},weights:[0.06,0],center:[0],scale:[1]} };
-    rankFrame(s,frame(2),4);
+    rankFrame(s,frame(2));
     const {slots}=s.pending;
     assert.deepEqual(slots.map(r=>r.invest),[false,false,false,multiple===1,true]);
     assert.equal(slots[1].ceiling,0);
     assert.equal(slots[2].ceiling,10000/960000);
     const restart=JSON.parse(JSON.stringify(s));
-    rankFrame(restart,frame(3),4);
+    rankFrame(restart,frame(3));
     assert.deepEqual(restart.pending.slots,slots);
-    rankFrame(restart,frame(4),4);
+    rankFrame(restart,frame(4));
     assert.equal(restart.last.pair.invested,3-multiple);
     assert.ok(restart.last.stress<0);
   }
