@@ -5,6 +5,7 @@
   "exports": {
     ".": "./src/engine.mjs",
     "./experiment": "./src/experiment.mjs",
+    "./economic-research": "./src/economic-research.mjs",
     "./account-panel": "./src/account-panel.mjs",
     "./account-archive": "./src/account-archive.mjs",
     "./journal": "./src/journal.mjs",
