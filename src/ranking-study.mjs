@@ -1,6 +1,6 @@
 import { digest } from './experiment.mjs';
 import { discoveryAllocation } from './allocation.mjs';
-import { propose, shortlist, synthesize } from './strategy-search.mjs';
+import { compareSearch, propose, shortlist, synthesize } from './strategy-search.mjs';
 
 // Prices and fees are integers in the same units. Returns and weights
 // are estimates. A rank is a simulated choice, never an order forecast.
@@ -44,7 +44,7 @@ export function refreshChallenger(s,at) {
     return;
   }
   const recent=s.history.slice(-4).map(h=>h.name);
-  const id=digest([1,s.stream,s.hold,s.training,s.trigger,recent,s.attempts]);
+  const id=digest([2,s.stream,s.hold,s.training,s.trigger,recent,s.attempts]);
   if (s.challenger?.id!==id) {
     const model=synthesize(s.stream,s.training,recent,s.trigger,s.attempts+1);
     if (!model) { delete s.challenger; return; }
@@ -57,7 +57,8 @@ export function refreshChallenger(s,at) {
     });
     const returns=screen.map(g=>g.stressed);
     const diagnostic=discoveryAllocation(screen.at(-1).slots,returns,id);
-    s.challenger={id,at,model,returns,diagnostic,screened:returns.length,
+    const comparison=compareSearch(s.stream,s.training,policy);
+    s.challenger={id,at,model,returns,diagnostic,...(comparison && {comparison}),screened:returns.length,
       excess:mean(screen.map(r=>r.stressed-Math.max(0,r.benchmark)))};
   }
   const p=s.pending,c=s.challenger;
@@ -78,7 +79,7 @@ function launch(s,frame) {
   const number = ++s.attempts;
   s.screened+=board.length;
   const id=digest([s.version,s.stream,number,frame.id,evidence,model,s.hold,choice.multiple]);
-  s.active={ id,number,...(choice.synthesis && {synthesis:choice.synthesis}),multiple:choice.multiple,hold:s.hold,parent:prior?.id ?? null,trigger:s.trigger,model,registered:frame.at,
+  s.active={ id,number,...(choice.comparison && {comparison:choice.comparison}),...(choice.synthesis && {synthesis:choice.synthesis}),multiple:choice.multiple,hold:s.hold,parent:prior?.id ?? null,trigger:s.trigger,model,registered:frame.at,
     source:frame.id,received:frame.received,evidence,split,phase:'validation',results:[],
     alternatives:board.slice(0,4).map(({rule,score,multiple})=>({ name:rule.name,score,multiple })) };
 }

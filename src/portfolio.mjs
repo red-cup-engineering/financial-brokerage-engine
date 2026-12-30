@@ -114,6 +114,9 @@ export function observe(prior, quotes, at, allowEntry = true, research) {
       net: filled.reduce((s,r) => s + r.net, 0), stress: filled.reduce((s,r) => s + r.stress, 0),
       uniform: eligible.reduce((sum,r) => sum + r.net,0),
       mse: rows.length ? mean(rows.map(r => ((r.estimate ?? 0)-r.net/r.entry)**2)) : null };
+    const returns=Object.fromEntries(rows.filter(r=>r.fillable && r.entry>0)
+      .map(r=>[digest([r.symbol,r.rule]),r.net/r.entry]));
+    state.history=[...(state.history ?? []).slice(-23),{at,returns}];
     state.pending = null;
     wave.selectedGap = pending.rows.some(r => r.selected && r.gap);
     const previous = search.active?.id;
@@ -172,7 +175,8 @@ export function observe(prior, quotes, at, allowEntry = true, research) {
         at, expires:q.time + model.maxAge, exitAt:at + model.horizon, edge:r.estimate,
         uncertainty:search.active.error, capacity:Math.floor(q.sellSize),horizon:search.stream,
         audience:'public' });
-      if (forecast) state.forecasts.push(forecast);
+      if (forecast) state.forecasts.push({...forecast,history:(state.history ?? [])
+        .filter(g=>Number.isFinite(g.returns[digest([r.symbol,r.rule])])).map(g=>[g.at,g.returns[digest([r.symbol,r.rule])]])});
     }
   }
   state.pending = { at, exit: at + model.horizon, rows };

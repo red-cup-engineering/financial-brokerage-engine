@@ -10,6 +10,15 @@ const finished = ['closed', 'cancelled', 'rejected', 'settled'];
 
 // The latest revision per client is a projection of the sealed journal.
 // Compare the exact head observed before any broker I/O when publishing.
+// A basket shares one book. Each sealed update carries the complete book
+// and one changed order. Replay distributes that book to all sibling legs.
+function indexOrder(orders,order) {
+  if (order.batch) for (const [id,other] of orders) {
+    if (order.batch===other.batch && id!==order.client)
+      orders.set(id,{...other,book:order.book,verified:order.verified});
+  }
+  orders.set(order.client,order);
+}
 function open(file,scope,codec) {
   const log = journal(file,'sandbox-order',scope);
   const pointer = log.current(), orders = new Map();
@@ -29,7 +38,7 @@ function open(file,scope,codec) {
       const body = readBlob(file,row.body).toString();
       const order = JSON.parse(codec.open(body,row.client));
       guard(order.client === row.client && order.book,'unbound-journal');
-      orders.set(row.client,order);
+      indexOrder(orders,order);
     }
   } catch (cause) { throw Error('order-journal-mismatch',{ cause }); }
   return { log,pointer,codec,orders };
@@ -39,21 +48,23 @@ function persist(store,old,order) {
   const previous = load(store).at(-1);
   if (!old) {
     guard(!store.orders.has(order.client),'duplicate-order');
-    guard(!previous || (previous.verified && !previous.book.halted &&
+    const extending=order.batch && previous?.batch===order.batch && previous.status==='held';
+    guard(!previous || extending || (previous.verified && !previous.book.halted &&
       previous.book.cash === order.book.contributions),'pending-exposure');
-  } else guard(previous === old && old.client === order.client,'concurrent-transition');
+  } else guard(store.orders.get(old.client)===old && old.client===order.client,'concurrent-transition');
   const body = store.codec.seal(JSON.stringify(order),order.client);
   const fields = { client:order.client,body:saveBlob(store.log.root,Buffer.from(body)) };
   if ((store.pointer.seq + 1) % 64 === 0) {
     const orders = load(store).filter(o => o.client !== order.client).map(o => {
+      if (order.batch && order.batch===o.batch) return o;
       guard(o.verified && !o.book.halted,'unresolved-checkpoint');
-      return { client:o.client, ticket:o.ticket, verified:true, book:{ pnl:o.book.pnl, cash:o.book.cash } };
+      return {client:o.client,ticket:o.ticket,batch:o.batch,verified:true,book:{pnl:o.book.pnl,cash:o.book.cash}};
     });
     const body = JSON.stringify({ seq:store.pointer.seq+1, previous:store.pointer.id, orders });
     fields.checkpoint = saveBlob(store.log.root,Buffer.from(store.codec.seal(body,order.client + ':checkpoint')));
   }
   store.pointer = store.log.append(store.pointer,fields,'concurrent-transition');
-  store.orders.set(order.client,order);
+  indexOrder(store.orders,order);
   return order;
 }
 function reserve(book, scope, symbol, id, side, limit, fee, quoteAt, at, quantity) {
@@ -64,8 +75,12 @@ function reserve(book, scope, symbol, id, side, limit, fee, quoteAt, at, quantit
     at, quoteAt, side, quantity, limit, fee }, policy);
 }
 function totals(orders) {
-  const last = orders.at(-1);
-  return { count: orders.length, realized: orders.reduce((sum, row) => sum + row.book.pnl, 0) / unit,
+  const active=orders.filter(o=>!o.verified && !finished.includes(o.status));
+  const last=active.find(o=>o.status.endsWith('unknown')) ?? active[0] ?? orders.at(-1);
+  const books=new Map(orders.map(o=>[o.batch ?? o.client,o.book]));
+  return { count:orders.length,realized:[...books.values()].reduce((sum,b)=>sum+b.pnl,0)/unit,
+    positions:active.map(o=>({symbol:o.symbol,status:o.status,quantity:o.book.holdings[o.symbol]?.quantity ?? 0,
+      client:o.client,exitAt:o.exitAt})),
     halted: last?.book.halted ?? null,
     reconciliation: !last ? 'No orders' : last.book.halted ? 'Halted' : last.verified ? 'Matched' :
       finished.includes(last.status) ? 'Awaiting broker balance' : 'Outstanding',
@@ -88,7 +103,19 @@ export async function runSandbox({ file, scope, venue, environment, clock, curre
   await current();
   const store = open(file,scope,codec);
   const orders = load(store);
-  let currentOrder = orders.at(-1);
+  const pending=orders.filter(o=>!o.verified && !finished.includes(o.status));
+  const unknown=pending.find(o=>o.status.endsWith('unknown'));
+  let currentOrder=unknown ?? pending.sort((a,b)=>a.exitAt-b.exitAt)[0] ?? orders.at(-1);
+  const extending=Boolean(ticket?.batch && pending.length && !unknown &&
+    pending.every(o=>o.status==='held' && o.batch===ticket.batch && o.mandate===ticket.mandate &&
+      o.decision===ticket.decision && o.exitAt>clock() && o.symbol!==ticket.symbol));
+  if (ticket?.batch) {
+    guard(ticket.batch===ticket.decision && Number.isSafeInteger(ticket.leg) && ticket.leg>=0 &&
+      ticket.leg<5 && ticket.leg===pending.length && (!pending.length || extending),'invalid-basket-sequence');
+  }
+  const inventory=()=>Object.fromEntries(Object.entries(currentOrder?.book.holdings ?? {})
+    .map(([symbol,h])=>[symbol,h.quantity]));
+  const preflight=(order,side)=>port.preflight(order,side,inventory());
   const update = patch => {
     currentOrder = persist(store, currentOrder, { ...currentOrder, ...patch, updated: clock() });
   };
@@ -154,7 +181,7 @@ export async function runSandbox({ file, scope, venue, environment, clock, curre
   if (currentOrder && finished.includes(currentOrder.status)) {
     if (currentOrder.book.halted) return totals(orders);
     if (!currentOrder.verified) {
-      if (!statement || statement.at <= currentOrder.updated || statement.at > clock() ||
+      if (!statement || orders.some(o=>!o.verified && o.updated>=statement.at) || statement.at > clock() ||
           clock() - statement.at > 600000 || statement.partial) return totals(orders);
       guard(Number.isSafeInteger(statement.cash) && typeof statement.flat === 'boolean', 'invalid-statement');
       const book = transition(currentOrder.book, { type: 'reconcile', id: currentOrder.client + ':statement',
@@ -164,7 +191,7 @@ export async function runSandbox({ file, scope, venue, environment, clock, curre
       if (book.halted) return totals(load(store));
     }
   }
-  if (currentOrder && !finished.includes(currentOrder.status)) {
+  if (!extending && currentOrder && !finished.includes(currentOrder.status)) {
     if (currentOrder.status !== 'held') await resolveAttempt();
     if (currentOrder.status === 'held' && !currentOrder.book.halted && clock() >= currentOrder.exitAt) {
       await current();
@@ -178,7 +205,7 @@ export async function runSandbox({ file, scope, venue, environment, clock, curre
         }
       } else {
         if (!allowExit) return totals(load(store));
-        const exit = await port.preflight(currentOrder, 'sell');
+        const exit = await preflight(currentOrder, 'sell');
         if (!exit) return totals(load(store));
         guard(priceOk(exit.price) && exit.at <= clock() && clock() - exit.at < clockLimit, 'stale-exit');
         const attempt = currentOrder.attempt + 1;
@@ -197,7 +224,7 @@ export async function runSandbox({ file, scope, venue, environment, clock, curre
     guard(fresh() && priceOk(ticket.limit) && fullCost <= protocol.orderLimit &&
       ticket.edge > 0 && totals(orders).realized * unit > -protocol.lossLimit, 'risk-refused');
     await current();
-    const entry = await port.preflight(ticket, 'buy');
+    const entry = await preflight(ticket, 'buy');
     if (!entry) return totals(orders);
     guard(priceOk(entry.price) && entry.price <= ticket.limit && entry.at <= clock()
       && clock() - entry.at < clockLimit && entry.cash >= fullCost &&
@@ -205,14 +232,21 @@ export async function runSandbox({ file, scope, venue, environment, clock, curre
     await current();
     guard(fresh(), 'expired-decision');
     const client = digest([scope, ticket.id]).slice(0, 40);
+    if (extending && currentOrder.book.cash!==entry.cash) return totals(load(store));
     if (currentOrder && currentOrder.book.cash !== entry.cash) {
       update({ book: transition(currentOrder.book, { type: 'reconcile', id: client + ':opening',
         at: clock(), cash: entry.cash, positions: {} }), verified: false });
       return totals(load(store));
     }
-    const book = reserve(openBooks(entry.cash), scope, ticket.symbol, client, 'buy',
+    const balance=extending ? currentOrder.book : openBooks(entry.cash);
+    if (ticket.batch) {
+      const holdings=Object.values(balance.holdings);
+      guard(holdings.reduce((s,h)=>s+h.cost,fullCost)<=ticket.budget &&
+        holdings.reduce((s,h)=>s+h.quantity,quantity)<=ticket.units,'basket-limits');
+    }
+    const book = reserve(balance, scope, ticket.symbol, client, 'buy',
       ticket.limit, ticket.fee*quantity, entry.at, clock(),quantity);
-    currentOrder = persist(store, null, { book, client, ticket:ticket.id, request:client,
+    currentOrder = persist(store, null, { book, client, ...(ticket.batch && {batch:ticket.batch}),ticket:ticket.id, request:client,
       decision:ticket.decision, mandate:ticket.mandate, source:ticket.source, trial:ticket.trial,
       security:ticket.security, horizon:ticket.horizon, quantity,
       status: 'entry-unknown', attempt: 0, symbol: ticket.symbol, limit: ticket.limit,

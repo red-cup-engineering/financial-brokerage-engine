@@ -1,5 +1,6 @@
 import { synthesizeRegressionProgram } from '@red-cup-engineering/strategy-program-synthesis-work-lot-service/regression-program';
 import { predictRegressionTree } from '@red-cup-engineering/computer-inference-engine/regression-tree';
+import { pairedEvidence, compareProcedures } from './validation.mjs';
 import { successor } from './campaign.mjs';
 import { digest, fit, unit } from './experiment.mjs';
 
@@ -16,7 +17,8 @@ const features = {
   margins: ['sales growth','operating margin','year-over-year change'],
 };
 const mean = a => a.reduce((s,v) => s + v,0) / a.length;
-const terms = ({ i,j,form },x) => {
+const terms = ({ i,j,form,columns },x) => {
+  if (form==='panel') return columns.map(i=>x[i]);
   const a = x[i], b = x[j];
   if (form === 'linear') return [a];
   if (form === 'curve') return [a,a*a];
@@ -37,8 +39,13 @@ function* grammar(stream) {
 }
 const vector = (model,x) => [1,...terms(model.rule,x).map((v,i) =>
   Math.max(-4,Math.min(4,(v-model.center[i])/model.scale[i])))];
+// On later searches allow the tree to partition joint feature space.
+function factors(x,terms) {
+  if (!terms) return x.slice(1);
+  return terms.map(([i,j])=>j ? Math.max(-1e9,Math.min(1e9,x[i]*x[j])) : x[i]);
+}
 export function estimate(model,x) {
-  if (model.program) return predictRegressionTree(model.program.tree,x.slice(1));
+  if (model.program) return predictRegressionTree(model.program.tree,factors(x,model.program.terms));
   const values = vector(model,x);
   return model.weights.reduce((s,w,i) => s + w * values[i],0);
 }
@@ -80,16 +87,23 @@ function simulate(model,rows,policy) {
   // Old examples lack realized stress. Use the decision estimate
   // for those discovery examples only.
   const value=mean(slots.map(r=>r.invest ? r.net-(r.stress ?? r.hurdle/policy.multiple) : 0));
-  return { excess:value-Math.max(0,mean(panel.map(r=>r.net))), traded:slots.some(r=>r.invest) };
+  return { net:value,excess:value-Math.max(0,mean(panel.map(r=>r.net))), traded:slots.some(r=>r.invest) };
 }
 // Reserve the last third of discovery groups for comparing rules. Keep
 // the learned splits frozen even if the candidate wins that screen.
 export function synthesize(stream,groups,recent,trigger,generation) {
-  const names=features[stream];
-  const cut=Math.floor(groups.length*2/3);
-  if (stream==='margins' || cut<4) return null;
-  const sample=groups.slice(0,cut).map(g=>({at:g.at,
-    rows:g.rows.map(([x,y])=>({x:x.slice(1,names.length+1),y}))}));
+  return fitTree(stream,groups.slice(0,Math.floor(groups.length*2/3)),recent,trigger,generation);
+}
+function fitTree(stream,groups,recent,trigger,generation) {
+  if (stream==='margins' || groups.length<4) return null;
+  const names=[...features[stream]],terms=names.map((_,i)=>[i+1]);
+  const width=names.length;
+  for(let i=1;i<=width;i++) for(let j=i+1;j<=width;j++) {
+    if (trigger==='costs' && i!==2 && j!==2) continue;
+    terms.push([i,j]);
+    names.push(names[i-1]+' × '+names[j-1]);
+  }
+  const sample=groups.map(g=>({at:g.at,rows:g.rows.map(([x,y])=>({x:factors(x,terms),y}))}));
   if (sample.reduce((n,g)=>n+g.rows.length,0)<8) return null;
   const depth=trigger==='unstable' ? 1 : trigger==='idle' || trigger==='costs' ? 3 : 2;
   const program=synthesizeRegressionProgram({subject:stream,features:names,groups:sample,
@@ -97,7 +111,20 @@ export function synthesize(stream,groups,recent,trigger,generation) {
     tests:['Reject a rule that loses after stressed fees','Reject a rule that fails to beat cash and the panel']});
   if (!program) return null;
   return {rule:{form:'tree',name:'Tree on '+names[program.tree.feature]+' · '+program.program.slice(-9),
-    i:program.tree.feature+1,daily:stream==='daily'},program};
+    i:terms[program.tree.feature][0],...(terms[program.tree.feature][1] && {j:terms[program.tree.feature][1]}),daily:stream==='daily'},program:{...program,terms}};
+}
+
+// A fitted multivariate ridge and a generated tree are distinct learning
+// procedures. Refit on each permitted prefix. The comparison never grants
+// order authority or replaces the prospective qualification stages.
+export function compareSearch(stream,groups,policy) {
+  return compareProcedures(groups,earlier=>{
+    const data=earlier.flatMap(g=>g.rows);
+    const columns=features[stream].map((_,i)=>i+1)
+      .filter(i=>data.some(([x])=>x[i]!==data[0][0][i]));
+    const ridge=columns.length && train({form:'panel',columns},data);
+    return {ridge,tree:fitTree(stream,earlier,[],'initial',1)};
+  },(model,rows)=>simulate(model,rows,policy));
 }
 
 export function propose(stream,groups,recent,trigger,policy,generation=1) {
@@ -107,6 +134,8 @@ export function propose(stream,groups,recent,trigger,policy,generation=1) {
   const evaluation = groups.slice(cut);
   const board = [];
   const learned=synthesize(stream,groups,recent,trigger,generation);
+  const comparison=learned && !forecast && groups.every(g=>g.rows.length) ?
+    compareSearch(stream,groups,policy ?? {multiple:1,limit:5,stress:x=>x[2]}) : undefined;
   const rules=[...grammar(stream)];
   if (learned) rules.push(learned.rule);
   for (const rule of rules) {
@@ -137,10 +166,17 @@ export function propose(stream,groups,recent,trigger,policy,generation=1) {
   board.sort((a,b) => Number(a.repeated)-Number(b.repeated) ||
     (policy && trigger==='idle' ? b.traded-a.traded : 0) || Number(b.responsive)-Number(a.responsive) ||
     (trigger === 'unstable' ? b.worst-a.worst : b.score-a.score) || b.score-a.score);
+  // Use early fold ranking to break economically tied discovery scores.
+  if (comparison?.selected==='tree') {
+    const top=board[0];
+    const index=board.findIndex(r=>r.rule.form==='tree' && r.score===top.score &&
+      r.worst===top.worst && r.responsive===top.responsive && r.repeated===top.repeated && r.traded===top.traded);
+    if (index>0) board.unshift(...board.splice(index,1));
+  }
   const first = board[0];
   if (!first || first.repeated) return null;
   const selected=first.rule===learned?.rule;
-  return { model:selected ? learned : train(first.rule,groups.flatMap(g => g.rows)), board,
+  return { ...(comparison && {comparison}), model:selected ? learned : train(first.rule,groups.flatMap(g => g.rows)), board,
     ...(learned && { synthesis:{ ...learned.program,selected,
       score:board.find(row=>row.rule===learned.rule).score } }),
     ...(policy && { multiple:first.multiple }),
@@ -210,20 +246,8 @@ function assess(waves,alpha) {
   if (result.traded < waves.length/2) return 'idle';
   if (result.stress <= 0) return 'costs';
   if (result.stress <= result.uniform) return 'benchmark';
-  let wins = 0;
-  for (let i=0;i<waves.length;i+=design.block) {
-    const w = summarize(waves.slice(i,i+design.block));
-    if (w.stress > Math.max(0,w.uniform)) wins++;
-  }
-  const blocks = waves.length/design.block;
-  // One-sided fair-sign reference only. Serial dependence can invalidate
-  // that reference. A pass queues review, never trading authority.
-  let mass = 2**-blocks, tail = 0;
-  for (let i=0;i<=blocks;i++) {
-    if (i >= wins) tail += mass;
-    mass *= (blocks-i)/(i+1);
-  }
-  if (alpha ? tail > alpha : wins < 4) return 'unstable';
+  const evidence=pairedEvidence(waves.map(w=>(w.stress-Math.max(0,w.uniform))/unit),design.block);
+  if (alpha ? evidence.signTail>alpha || !(evidence.lower>0) : evidence.wins<4) return 'unstable';
   return 'pass';
 }
 export function closeGroup(search,wave,rows,source) {
@@ -243,7 +267,8 @@ export function closeGroup(search,wave,rows,source) {
     const next = successor(phase,verdict,active.number,wave.at);
     if (verdict === 'pass') {
       active.completed ??= {};
-      active.completed[phase] = summarize(sample);
+      active.completed[phase] = { ...summarize(sample),
+        excessDollars:pairedEvidence(sample.map(w=>(w.stress-Math.max(0,w.uniform))/unit),design.block) };
       active.phase = next.phase;
       active[active.phase] = [];
       active.design[active.phase] ??= 24;

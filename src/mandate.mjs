@@ -1,4 +1,4 @@
-import { sizeTargets } from './allocation.mjs';
+import { sizeTargets, basketRisk } from './allocation.mjs';
 import { digest, protocol, unit } from './experiment.mjs';
 import { journal, saveBlob, readBlob } from './journal.mjs';
 
@@ -14,13 +14,14 @@ const money = value => {
 export function mandate({ scope, venue, environment, at, revision, input }) {
   const programsHere = programs[venue+':'+environment];
   const capital = money(input.capital), loss = money(input.loss);
+  const positions=Number(input.positions ?? 1);
   const days = Number(input.days), units = Number(input.units);
   if (!scope || !revision || !programsHere || !positive(capital) || !positive(loss) ||
-      !positive(days) || days > 365 || !positive(units) || units > 100 ||
+      !positive(positions) || positions>5 || !positive(days) || days > 365 || !positive(units) || units > 100 ||
       capital > protocol.orderLimit || loss > Math.min(capital,protocol.lossLimit) ||
       !['study','all'].includes(input.universe) || !['net','conservative'].includes(input.goal))
     throw Error('invalid-mandate');
-  const record = { version:1, scope, venue, environment, at, revision, capital, loss, units,
+  const record = { version:1, scope, venue, environment, at, revision, capital, loss, units, positions,
     expires:at+days*86400000, horizons:input.universe === 'all' ? programsHere : programsHere.slice(0,1),
     goal:input.goal, actions:['enter','close'], benchmark:'cash and unchanged holdings' };
   return { ...record,id:digest(record) };
@@ -38,14 +39,14 @@ export function statement({ cash, positions, orders, at, partial }) {
   return n === null ? null : { cash:n, at, partial, flat:!positions.length && !orders.length };
 }
 
-// A dedicated test account can hold one long instrument at a time. Pending
+// Only one basket at a time may enter a dedicated test account. Pending
 // broker effects consume all entry capacity. Limit loss as if the entire
 // purchase could be lost, including the estimated entry fee.
 export function decidePortfolio({ scope, venue, snapshot, revision, grant, orders, forecasts, now, blocked }) {
-  const base = { version:2, at:now, scope, venue, environment:snapshot.environment, revision,
+  const base = { version:3, at:now, scope, venue, environment:snapshot.environment, revision,
     mandate:grant?.id ?? null, realized:orders.realized, next:now+300000, alternatives:[] };
   function finish(reason, target=null) {
-    const record = { ...base, reason,target };
+    const record = { ...base,reason,target,targets:base.targets ?? (target ? [target] : []) };
     return { ...record,id:digest(record) };
   }
   if (!authorized(grant,scope,venue,snapshot.environment,now)) return finish('No current test mandate');
@@ -72,6 +73,14 @@ export function decidePortfolio({ scope, venue, snapshot, revision, grant, order
   }
   base.allocation='long-only-v2';
   base.alternatives=sizeTargets(rows,grant,Math.min(grant.capital,reading.cash),budget);
+  if (grant.positions>1) {
+    base.allocation='joint-scenarios-v1';
+    const {targets,risk}=basketRisk(rows,grant,Math.min(grant.capital,reading.cash),budget,base.alternatives);
+    base.targets=targets;
+    base.risk=risk;
+    return targets.length ? finish('Enter basket within mandate',targets[0]) :
+      finish('Hold cash · '+(risk.reason ?? 'No affordable joint allocation'));
+  }
   let best=null;
   for (const [i,target] of base.alternatives.entries()) {
     const {forecast,cost,rate}=rows[i];
