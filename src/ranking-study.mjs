@@ -10,6 +10,7 @@ const day = 86400000;
 const dailyPlan={ lag:2, maxStep:5*day, cost:0.002, extra:0.002 };
 const plans = {
   daily:dailyPlan, issuers:dailyPlan,
+  intraday:{ lag:1, maxStep:12*60000, cost:0.001, extra:0.001 },
   books:{ lag:1, maxStep:12*60000, cost:0, extra:10000 }
 };
 
@@ -18,7 +19,7 @@ function allocation(stream,multiple=1) {
   const plan=plans[stream];
   return { multiple,limit:plan===dailyPlan ? 10 : 5,
     // x[4] is YES midpoint in dollars. x[2] is spread over midpoint.
-    stress:plan===dailyPlan ? ()=>plan.extra :
+    stress:plan!==plans.books ? ()=>plan.extra :
       x=>plan.extra/bookCost(x),
     // A future ask is unknown. Never require a price improvement for
     // the model to have a chance of clearing stress at a dollar exit.
@@ -138,7 +139,7 @@ function finish(s,frame,quotes,plan) {
     }
     const net=ratio-1-plan.cost;
     control.push(net);
-    const stress=daily ? plan.extra : plan.extra/row.entry;
+    const stress=plan!==plans.books ? plan.extra : plan.extra/row.entry;
     const weight=weights.get(row.key) ?? 0;
     challengeNet+=weight*net;
     challengeStress+=weight*(net-stress);
@@ -286,7 +287,7 @@ export function rankingReport(s) {
     'Check later entry prices' : step+1<plans[s.stream].lag+s.hold ?
     'Track holdings until the scheduled exit' : 'Measure exit against cash and the full panel';
   return { ...report,training:training.length,next,
-    method:s.stream==='issuers' ? 'SEC forecasts and daily stock valuations' : s.stream==='daily' ? 'Daily stock marks' : 'Short interval YES books',
+    method:s.stream==='issuers' ? 'SEC forecasts and daily stock valuations' : s.stream==='intraday' ? 'XGAT intraday replay' : s.stream==='daily' ? 'Daily stock marks' : 'Short interval YES books',
     active:active && { ...active,results:undefined,progress:active.results.length,
       attemptsForward:active.results.filter(r=>r.attempted ?? r.forward).length,
       completedForward:active.results.filter(r=>r.forward && !r.missing).length },

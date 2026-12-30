@@ -8,6 +8,7 @@ import { digest, fit, unit } from './experiment.mjs';
 const features = {
   issuers: ['SEC margin forecast','absolute daily move','daily move','log price'],
   daily: ['fund weight','absolute daily move','daily move','log price'],
+  intraday: ['queue imbalance','relative spread','book move','EUR midpoint'],
   books: ['queue imbalance','relative spread','book move','YES midpoint'],
   contracts: ['queue imbalance','relative spread','price move','contract midpoint'],
   stocks: ['queue imbalance','relative spread','price move','margin forecast'],

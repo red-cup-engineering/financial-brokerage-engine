@@ -5,7 +5,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 const encode = value => Buffer.from(JSON.stringify(value));
 const check = (ok, error) => { if (!ok) throw new Error(error); };
 const MiB = 1048576;
-const format = 12;
+const format = 13;
 
 function load(tape,id) { return JSON.parse(readBlob(tape.root,id)); }
 function save(tape,bytes) { return saveBlob(tape.root,bytes); }
@@ -61,7 +61,15 @@ function capture(adapter, ctx, pages, clock, tape, fetchImpl) {
     let response, sent;
     for (let attempt = 0; attempt < 5; attempt++) {
       sent = clock();
-      response = await fetchImpl(url, { method: 'GET', headers, redirect: 'error', signal: AbortSignal.timeout(30000) });
+      response = await fetchImpl(url, { method:'GET',headers,redirect:adapter.redirect ? 'manual' : 'error',signal:AbortSignal.timeout(30000) });
+      if (adapter.redirect && [301,302,307,308].includes(response.status)) {
+        const to=new URL(response.headers.get('location'),url);
+        await response.body?.cancel();
+        check(!to.username && !to.password && !to.hash && adapter.redirect(url,to),'redirect-refused');
+        // No credentials or signed delivery URLs in the tape. The exchange
+        // URL and the received bytes are sufficient to reproduce the read.
+        response=await fetchImpl(to,{method:'GET',redirect:'error',signal:AbortSignal.timeout(30000)});
+      }
       if (![429,502,503,504].includes(response.status) || attempt === 4) break;
       const retry = response.headers.get('retry-after');
       const delay = retry == null ? 0 : /^\d+$/u.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - Date.now();
