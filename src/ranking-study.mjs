@@ -1,6 +1,6 @@
 import { investigate, freezeBasket, settleBasket } from './hypotheses.mjs';
 import { digest } from './experiment.mjs';
-import { simulateEventDrivenExecution } from '@red-cup-engineering/transaction-cost-replay-service';
+import { replayShares } from './share-execution.mjs';
 import { discoveryAllocation } from './allocation.mjs';
 import { compareSearch, propose, shortlist, synthesize } from './strategy-search.mjs';
 
@@ -130,16 +130,8 @@ function assess(s,result) {
 // A one-share-equivalent lot can trade up to 1% of the observed
 // five-minute volume. The simulated exit must completely flatten the lot.
 function barReturn(p,row,exit,at) {
-  const market=(price,volume)=>({share:{price:price/1000000,volume}});
-  const iso=n=>new Date(n).toISOString();
-  const report=simulateEventDrivenExecution({initialCapital:row.entry/1000000,
-    execution:{maximumParticipationRate:0.01,spreadBps:5,impactBpsAtFullParticipation:20},
-    periodsPerYear:1,periods:[
-      {at:iso(p.at),fillAt:iso(p.entryAt),outcomeAt:iso(at),market:market(row.entry,row.volume),
-        weights:{share:1},realizedReturns:{share:exit.bid/row.entry-1}},
-      {at:iso(at),fillAt:iso(at),outcomeAt:iso(at+1),market:market(exit.bid,exit.volume),
-        weights:{},realizedReturns:{share:0}}
-    ]});
+  const report=replayShares(p.at,{at:p.entryAt,close:row.entry/1000000,volume:row.volume},
+    {at,close:exit.bid/1000000,volume:exit.volume},row.entry/1000000);
   return Object.keys(report.finalWeights).length ? null : report.metrics.totalReturn;
 }
 
