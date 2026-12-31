@@ -5,7 +5,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 const encode = value => Buffer.from(JSON.stringify(value));
 const check = (ok, error) => { if (!ok) throw new Error(error); };
 const MiB = 1048576;
-const format = 26;
+const format = 27;
 
 function load(tape,id) { return JSON.parse(readBlob(tape.root,id)); }
 function save(tape,bytes) { return saveBlob(tape.root,bytes); }
@@ -39,7 +39,7 @@ function* earlierSamples(tape,prev,disclosures=false) {
   };
 }
 function inputs(tape, prev, at, read) {
-  return { at, read, earlierSamples:disclosures=>earlierSamples(tape,prev,disclosures), research:{ seq:prev.seq+1, previous:prev.id }, catalog: prev.catalog ? load(tape, prev.catalog) : null,
+  return { at, read, archive:(id,format)=>format==='bytes'?readBlob(tape.root,id):load(tape,id), earlierSamples:disclosures=>earlierSamples(tape,prev,disclosures), research:{ seq:prev.seq+1, previous:prev.id }, catalog: prev.catalog ? load(tape, prev.catalog) : null,
     state: prev.state ? load(tape, prev.state) : null };
 }
 function resource(adapter, value) {
