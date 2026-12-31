@@ -1,4 +1,4 @@
-import { acquireReport } from '@red-cup-engineering/issuer-research-media-service/primary-document';
+import { acquireReport,supportsExposure } from '@red-cup-engineering/issuer-research-media-service/primary-document';
 import { directory,datasets,observations } from '@red-cup-engineering/economic-engine/statistical-catalog';
 import { relationships } from './mechanisms.mjs';
 import { digest } from './experiment.mjs';
@@ -37,7 +37,7 @@ export function registerExposure(lab,q,driver,series,at) {
   if(primary) track.open=id;
   return {id,at,primary,series,driver,graph,delta,value,alternative,control:benchmark(q),
     selected:choice.id,rival:other.id,question:'Does '+driver.channel+' favor the '+(choice===high?'higher':'lower')+
-      ' revenue estimate when '+driver.name+(delta>0?' rise?':' fall?'),
+      ' revenue estimate when '+driver.name+' '+(driver.name.endsWith('s')?(delta>0?'rise?':'fall?'):(delta>0?'rises?':'falls?')),
     falsifier:'The selected forecast must beat both the rival and the original benchmark on squared error.'};
 }
 
@@ -129,8 +129,27 @@ async function investigate(lab,q,at,read) {
 // received document across failed searches. Keep each follow-up separate
 // from the original graph, quotes, trade decision and evidence clock.
 export async function investigateDisclosure(s,at,read) {
-  const lab=s.lab??={version:1,documents:0,characters:0,failures:0,registered:0,tracks:[],
+  const lab=s.lab??={version:2,documents:0,characters:0,failures:0,registered:0,tracks:[],
     producers:[],attempts:{},lookups:{},cache:{},recent:[]};
+  if(lab.version===1) {
+    // Keep the original prediction and graph on the preceding journal head.
+    // Charge an invalid primary once. A later comparison has its own clock.
+    for(const old of s.pending.filter(p=>p.document)) {
+      if(old.external && supportsExposure(old.external.driver)) continue;
+      if(old.external) {
+        old.withdrawn=resolveExposure(lab,old,{invalid:true,at});
+        const row=lab.recent.find(r=>r.id===old.id);
+        if(row) {
+          row.status='Withdrawn · passage does not identify the proposed exposure';
+          delete row.question;
+        }
+        delete old.external;
+      }
+      delete old.document;
+      old.studyAfter=at;
+    }
+    lab.version=2;
+  }
   const q=s.pending.filter(q=>!q.external && q.at<at && at<q.market.close && (q.studyAfter??0)<=at)
     .sort((a,b)=>(a.studyAfter??0)-(b.studyAfter??0)||a.at-b.at)[0];
   if(!q) return;
