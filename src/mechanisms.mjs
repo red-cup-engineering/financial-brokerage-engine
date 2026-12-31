@@ -5,12 +5,12 @@ import { createSignGraph,querySignGraph } from '@red-cup-engineering/signgraph/s
 
 const type=defineSchemaType({$id:'https://schemas.561.group/financial/EconomicEntity.json',
   type:'string',title:'Economic entity',description:'Scoped identifier in an issuer investigation'});
-const relations=['issues','reports','tests','competes','mentions','quotes','settles','investigates'].map(id=>({
+const relations=['issues','reports','tests','competes','mentions','quotes','settles','investigates','exposed','measures','challenges'].map(id=>({
   id,subjectTypes:[type.id],objectTypes:[type.id],witnessTypes:[type.id]}));
 
 // Keep the edges with their witnesses, so a later investigation can
 // traverse from a publisher to a driver without parsing descriptions.
-export function relationships(q) {
+export function relationships(q,extension=[]) {
   const links=[],cells=new Map();
   function mark(id) {
     if(!cells.has(id)) {
@@ -33,6 +33,7 @@ export function relationships(q) {
     }
   }
   links.push(['Model/'+q.rivals[0].id,'competes','Model/'+q.rivals[1].id,q.source]);
+  links.push(...extension);
   const unique=[...new Map(links.map(row=>[JSON.stringify(row),row])).values()];
   const edges=unique.map(([s,predicate,o,w])=>({subject:mark(s),predicate,object:mark(o),witness:mark('Receipt/'+w)}));
   const graph=createSignGraph({relations,edges,cells:[...cells.values()]});

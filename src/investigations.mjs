@@ -1,3 +1,5 @@
+import { investigateDisclosure,disclosureReport,resolveExposure } from './disclosure-study.mjs';
+export { catalogOrigin } from '@red-cup-engineering/economic-engine/statistical-catalog';
 import { registerTopic } from './topic-study.mjs';
 import { followTopic as resolveTopic } from './topic-study.mjs';
 import { digest,unit } from './experiment.mjs';
@@ -49,6 +51,7 @@ export function observeLiquidity(s,changes) {
 // an earlier decision or transfer subsequent results to its publishers.
 export async function followTopic(s,at,read) {
   await resolveTopic(s,at,read);
+  await investigateDisclosure(s,at,read);
   const q=s.pending.filter(p=>p.revisit<=at && at<p.market.close && !p.topic)
     .sort((a,b)=>a.revisit-b.revisit)[0];
   if(!q) return;
@@ -191,14 +194,14 @@ export function settle(s,q,outcome) {
   }
   const netMicros=binary && q.execution?.entered ? (invalid?0:Number((q.side==='yes')===Boolean(yes))*unit)-q.execution.ask-q.cost:undefined;
   s.topics=s.topics.slice(-512);
-  s.closed=[...s.closed,{id:q.id,asset:q.asset,outcome,results,topicResult,netMicros,execution:q.execution,exit:q.exit}].slice(-32);
+  s.closed=[...s.closed,{id:q.id,asset:q.asset,external:resolveExposure(s.lab,q,outcome),outcome,results,topicResult,netMicros,execution:q.execution,exit:q.exit}].slice(-32);
   s.pending.splice(s.pending.indexOf(q),1);
 }
 
 export function inquiryReport(s) {
   if(!s) return;
   const {cycles,started,tests,failures,status,missed}=s;
-  return {cycles,started,tests,failures,status,missed,authority:'simulation only',open:s.pending.length,
+  return {cycles,started,tests,failures,status,missed,lab:disclosureReport(s.lab),authority:'simulation only',open:s.pending.length,
     providers:s.providers.length,selected:s.providers.filter(p=>p.pulls).sort((a,b)=>b.last-a.last).slice(0,6),
     methods:s.methods,topics:s.topics.length,closed:s.closed.slice(-3),proxies:s.liquidity?.length??0,
     calibration:[...new Set(s.liquidity?.map(r=>r.session))].map(session=>({session,...friction(s,session)})),samples:s.delays.length,last:s.delays.at(-1),
