@@ -1,7 +1,10 @@
 import { acquireReport,supportsExposure } from '@red-cup-engineering/issuer-research-media-service/primary-document';
-import { directory,datasets,observations } from '@red-cup-engineering/economic-engine/statistical-catalog';
+import { directory,datasets,observations,officialSources,officialObservations } from '@red-cup-engineering/economic-engine/statistical-catalog';
 import { relationships } from './mechanisms.mjs';
 import { digest } from './experiment.mjs';
+
+import { screen } from './measurement-study.mjs';
+import { factsUrl,issuerEvidence } from '@red-cup-engineering/issuer-research-media-service/economic-drivers';
 
 const day=86400000;
 const families=7;
@@ -13,32 +16,35 @@ const boundary=2*families/0.05;
 const benchmark=q=>q.market.strike!=null?q.market.mid:q.baseline;
 const estimate=(q,h)=>q.market.strike!=null?h.probability:h.sales/q.base-1;
 
-export function registerExposure(lab,q,driver,series,at) {
-  if(!(at>=series.at && at>=q.document.received && at>q.at && at<q.market.close)) return;
-  const [high,low]=q.rivals.slice().sort((a,b)=>b.sales-a.sales);
-  const delta=series.points[3].value-series.points[2].value;
-  if(!delta || high.sales===low.sales) return;
-  const choice=delta*driver.sign>0?high:low,other=choice===high?low:high;
-  const value=estimate(q,choice),alternative=estimate(q,other);
-  if(![value,alternative,benchmark(q)].every(Number.isFinite)) return;
+export function registerExposure(lab,q,driver,study,at) {
+  const {best,peer}=study;
+  if(!best || !(at>=best.series.at && at>=q.document.received && at>q.at && at<q.market.close)) return;
+  const {series,delta,prediction:value,opposite:alternative,question}=best;
+  const rivals=q.rivals.map(h=>estimate(q,h));
+  if(peer?.test) rivals.push(peer.test.prediction);
+  if(![value,alternative,benchmark(q),...rivals].every(Number.isFinite)) return;
   let track=lab.tracks.find(r=>r.term===driver.name);
   if(!track) {
     track={term:driver.name,n:0,missing:0,wealth:1,boundary,peak:1,closedAt:0};
     lab.tracks.push(track);
   }
-  const id=digest([q.id,driver.name,series.source,series.series,at]);
+  const id=digest([q.id,best,peer??null,at]);
   const primary=value!==alternative && !track.open && track.closedAt<at;
   const links=q.document.links.map(l=>['CIK/'+q.cik,'mentions','Exposure/'+l.name,q.document.source]);
   links.push(['CIK/'+q.cik,'exposed','Channel/'+driver.channel,q.document.source],
     ['Provider/'+series.provider,'measures','Series/'+series.provider+'/'+series.dataset+'/'+series.series,series.source],
     ['Series/'+series.provider+'/'+series.dataset+'/'+series.series,'tests','Channel/'+driver.channel,series.source],
-    ['Model/'+choice.id,'challenges','Model/'+other.id,series.source]);
+    ['Model/'+best.vintage,'challenges','Model/'+q.rivals[0].id,series.source]);
+  if(study.competitor) {
+    rivals.push(study.competitor.prediction);
+    links.push(['Model/'+best.vintage,'challenges','Model/'+study.competitor.key,study.competitor.source]);
+  }
+  if(peer?.test) links.push(['CIK/'+q.cik,'investigates','CIK/'+peer.cik,peer.source]);
   const graph=relationships(q,links);
   if(primary) track.open=id;
-  return {id,at,primary,series,driver,graph,delta,value,alternative,control:benchmark(q),
-    selected:choice.id,rival:other.id,question:'Does '+driver.channel+' favor the '+(choice===high?'higher':'lower')+
-      ' revenue estimate when '+driver.name+' '+(driver.name.endsWith('s')?(delta>0?'rise?':'fall?'):(delta>0?'rises?':'falls?')),
-    falsifier:'The selected forecast must beat both the rival and the original benchmark on squared error.'};
+  return {id,at,primary,series,driver,graph,delta,value,alternative,control:benchmark(q),rivals,question,
+    qualified:best.skill>0 && best.audit.reduction>0 && value!==alternative,
+    falsifier:'Beat unchanged growth or the contract midpoint, both issuer models, the opposing prediction and any peer model.'};
 }
 
 // Publish the outcome even after an invalidation. Missing observations
@@ -53,7 +59,7 @@ export function resolveExposure(lab,q,outcome) {
     outcome.at>=outcome.published && Boolean(outcome.source);
   const loss=v=>(v-y)**2;
   const model=valid?loss(trial.value):undefined;
-  const target=valid?Math.min(loss(trial.control),loss(trial.alternative)):undefined;
+  const target=valid?Math.min(loss(trial.control),loss(trial.alternative),...(trial.rivals??[]).map(loss)):undefined;
   const gain=valid?(target-model)/(target+model+1e-12):-1;
   if(trial.primary) {
     delete track.open;
@@ -62,9 +68,19 @@ export function resolveExposure(lab,q,outcome) {
     track.peak=Math.max(track.peak,track.wealth);
     if(valid) track.n++;else track.missing++;
   }
+  if(valid && q.screen) {
+    const baseline=loss(trial.control);
+    for(const test of q.screen.tested) {
+      const err=loss(test.prediction);
+      const record=lab.learning.find(r=>r.key===test.key)??{key:test.key,n:0,sum:0};
+      record.n++;
+      record.sum+=(baseline-err)/(baseline+err+1e-12);
+      lab.learning=[...lab.learning.filter(r=>r!==record),record].slice(-512);
+    }
+  }
   const provider=lab.producers.find(p=>p.code===trial.series.provider);
   if(provider && valid && trial.value!==trial.alternative) {provider.results++;provider.sum+=gain;}
-  return {id:trial.id,primary:trial.primary,valid,model,target,gain,source:outcome.source,at:outcome.at};
+  return {id:trial.id,primary:trial.primary,valid,model,target,gain,execution:trial.execution,exit:trial.exit,source:outcome.source,at:outcome.at};
 }
 
 function producer(lab,item) {
@@ -76,7 +92,88 @@ function producer(lab,item) {
   return p;
 }
 
-async function investigate(lab,q,at,read) {
+// Direct sources have independent failure and refresh clocks. Reserve at
+// most two attempts per series per UTC day on each configuration.
+async function acquire(lab,q,driver,at,read) {
+  const pool=[];
+  for(const item of q.document.drivers.flatMap(d=>officialSources(d.name,at))) {
+    const p=producer(lab,item),key=item.provider+'/'+item.dataset;
+    const check={provider:p.code,dataset:item.dataset,term:item.term};
+    q.reads.push(check);
+    let entry=lab.direct[key];
+    if(!entry || at>=entry.retry) {
+      const today=Math.floor(at/day),attempts=entry?.today===today?entry.attempts+1:1;
+      entry=lab.direct[key]={today,attempts,retry:attempts>=2?(today+1)*day:at+day/2};
+      p.requests++;
+      try {
+        const page=await read(item.url,item.provider==='UST'?'bytes':undefined);
+        entry.source=page.id;
+        entry.series=officialObservations(page,item);
+        if(entry.series.length) p.accepted++;
+      } catch {lab.failures++;}
+    }
+    check.source=entry.source;
+    if(entry.series) pool.push(...entry.series);
+    else check.failed=true;
+  }
+  try {
+    if(!lab.registry || at-lab.registry.at>=day) lab.registry=await directory(read);
+    let search=lab.cache[driver.name];
+    if(!search || at-search.at>day) {
+      search=await datasets(read,lab.registry,driver.name);
+      lab.cache[driver.name]=search;
+    }
+    const rank=item=>{
+      const p=producer(lab,item);
+      return (p.requests===0?2:0)+p.sum/(p.results+8)+(p.accepted+1)/(p.requests+2)+
+        (item.indexed-at)/(365*day)-Math.min(1,(lab.attempts[item.provider+'/'+item.dataset]??0)*0.2);
+    };
+    const choices=search.choices.map(item=>({item,rank:rank(item)})).sort((a,b)=>b.rank-a.rank);
+    const queried=new Set();
+    for(const {item} of choices) {
+      if(queried.size>=(pool.length?1:3)) break;
+      if(queried.has(item.provider)) continue;
+      queried.add(item.provider);
+      const p=producer(lab,item),key=p.code+'/'+item.dataset;
+      p.requests++;lab.attempts[key]=(lab.attempts[key]??0)+1;
+      const check={provider:p.code,dataset:item.dataset,term:driver.name,search:search.source};
+      q.reads.push(check);
+      try {
+        const reply=await observations(read,item);
+        check.source=reply.source;
+        if(reply.series.length) p.accepted++;
+        pool.push(...reply.series.slice(0,4));
+      } catch {check.failed=true;lab.failures++;}
+    }
+  } catch {lab.failures++;}
+  return pool;
+}
+
+async function history(q,read) {
+  if(q.history) return;
+  const e=issuerEvidence(await read(factsUrl(q.cik)),q.cik);
+  if(e?.latest.id!==q.filing || e.latest.growth!==q.baseline || e.base!==q.base) throw Error('changed-report');
+  q.history=e.history;
+  q.historySource=e.source;
+  q.historyAt=e.received;
+}
+
+function comparison(s,q) {
+  const sic=q.document.sic;
+  const peers=[];
+  for(const r of s.pending) {
+    if(r.cik===q.cik) continue;
+    const words=r.subject.toLowerCase().split(/[^a-z0-9]+/u).filter(Boolean);
+    const lead=q.document.links.find(l=>['supplier','customer','competition'].includes(l.name) &&
+      words.join('').length>=6 && (' '+l.quote.toLowerCase().replace(/[^a-z0-9]+/gu,' ')+' ').includes(' '+words.join(' ')+' '));
+    const match=/^\d{4}$/u.test(sic) && sic!=='0000' && sic===(r.document?.sic??r.industryCode);
+    if(lead||match) peers.push({r,reason:lead?'Name in '+lead.name+' passage':'Same SEC industry '+sic,lead});
+  }
+  return peers.sort((a,b)=>Number(!!b.lead)-Number(!!a.lead)||a.r.cik-b.r.cik)[0];
+}
+
+async function investigate(s,q,at,read) {
+  const lab=s.lab;
   if(!q.document) {
     q.document=await acquireReport(q,read);
     lab.documents++;
@@ -84,63 +181,56 @@ async function investigate(lab,q,at,read) {
   }
   const d=q.document;
   if(!d.drivers.length) return 'No measurable exposure found';
-  if(!lab.registry || at-lab.registry.at>=day) lab.registry=await directory(read);
-  const drivers=d.drivers.slice().sort((a,b)=>
-    (lab.lookups[a.name]??0)-(lab.lookups[b.name]??0));
-  const driver=drivers[0];
+  await history(q,read);
+  const match=comparison(s,q);
+  let peer;
+  if(match) {
+    const {r,reason,lead}=match;
+    try {
+      await history(r,read);
+      peer={cik:r.cik,issuer:r.issuer,reason,history:r.history,source:r.historySource??r.source,
+        at:r.historyAt??r.at,passage:lead?.quote};
+    } catch {lab.failures++;}
+  }
+  const priority=h=>(1+h.score+Number(h.passages.length>1)+4*Number(officialSources(h.name,at).length===0))/
+    (1+(q.tried?.[h.name]??0)*10);
+  const driver=d.drivers.slice().sort((a,b)=>priority(b)-priority(a)||(lab.lookups[a.name]??0)-(lab.lookups[b.name]??0))[0];
+  q.tried??={};
+  q.tried[driver.name]=(q.tried[driver.name]??0)+1;
   lab.lookups[driver.name]=(lab.lookups[driver.name]??0)+1;
-  let search=lab.cache[driver.name];
-  if(!search || at-search.at>day) {
-    search=await datasets(read,lab.registry,driver.name);
-    lab.cache[driver.name]=search;
+  let last=at;
+  const pool=await acquire(lab,q,driver,at,async(...args)=>{
+    const page=await read(...args);
+    last=Math.max(last,page.at);
+    return page;
+  });
+  const received=Math.max(last,d.received,q.historyAt??0,peer?.at??0,...pool.map(z=>z.at));
+  q.screen=screen(s,q,driver,pool,peer,received);
+  lab.screened+=q.screen.tested.length;
+  if(q.screen.peer?.test) lab.paired++;
+  const selected=d.drivers.find(r=>r.name===q.screen.term);
+  q.external=registerExposure(lab,q,selected,q.screen,received);
+  if(!q.external) {
+    q.studyAfter=at+(pool.length?day:3600000);
+    return pool.length?'No aligned forecast':'No matching measure';
   }
-  const rank=item=>{
-    const p=producer(lab,item);
-    return (p.requests===0?2:0)+p.sum/(p.results+8)+(p.accepted+1)/(p.requests+2)+
-      (item.indexed-at)/(365*day)-Math.min(1,(lab.attempts[item.provider+'/'+item.dataset]??0)*0.2);
-  };
-  const choices=search.choices.map(item=>({item,rank:rank(item)})).sort((a,b)=>b.rank-a.rank);
-  const queried=new Set();
-  for(const {item} of choices) {
-    if(queried.size>=3) break;
-    if(queried.has(item.provider)) continue;
-    queried.add(item.provider);
-    const p=producer(lab,item),key=p.code+'/'+item.dataset;
-    p.requests++;lab.attempts[key]=(lab.attempts[key]??0)+1;
-    const check={provider:p.code,dataset:item.dataset,term:driver.name,search:search.source};
-    q.reads.push(check);
-    let reply;
-    try {reply=await observations(read,item);}
-    catch {check.failed=true;lab.failures++;continue;}
-    check.source=reply.source;
-    if(!reply.series) continue;
-    p.accepted++;
-    q.external=registerExposure(lab,q,driver,reply.series,reply.at);
-    if(q.external) {
-      lab.registered++;
-      return q.external.primary?'Primary comparison registered':
-        q.external.value===q.external.alternative?'Identical outcome forecasts':'Overlapping comparison';
-    }
-  }
-  return 'No eligible series';
+  lab.registered++;
+  return q.external.primary?'Primary comparison registered':'Exploratory comparison';
 }
-
-// Read at most one filing and three data responses per tick. Reuse the
-// received document across failed searches. Keep each follow-up separate
-// from the original graph, quotes, trade decision and evidence clock.
 export async function investigateDisclosure(s,at,read) {
-  const lab=s.lab??={version:2,documents:0,characters:0,failures:0,registered:0,tracks:[],
+  const lab=s.lab??={version:3,learning:[],direct:{},screened:0,paired:0,documents:0,characters:0,failures:0,registered:0,tracks:[],
     producers:[],attempts:{},lookups:{},cache:{},recent:[]};
-  if(lab.version===1) {
+  if(lab.version<3) {
     // Keep the original prediction and graph on the preceding journal head.
     // Charge an invalid primary once. A later comparison has its own clock.
     for(const old of s.pending.filter(p=>p.document)) {
-      if(old.external && supportsExposure(old.external.driver)) continue;
+      old.industryCode=old.document.sic;
+      if(old.external && old.external.series.frequency==='monthly' && supportsExposure(old.external.driver)) continue;
       if(old.external) {
         old.withdrawn=resolveExposure(lab,old,{invalid:true,at});
         const row=lab.recent.find(r=>r.id===old.id);
         if(row) {
-          row.status='Withdrawn · passage does not identify the proposed exposure';
+          row.status='Withdrawn · frequency or passage mismatch';
           delete row.question;
         }
         delete old.external;
@@ -148,7 +238,7 @@ export async function investigateDisclosure(s,at,read) {
       delete old.document;
       old.studyAfter=at;
     }
-    lab.version=2;
+    Object.assign(lab,{version:3,learning:[],direct:{},screened:0,paired:0});
   }
   const q=s.pending.filter(q=>!q.external && q.at<at && at<q.market.close && (q.studyAfter??0)<=at)
     .sort((a,b)=>(a.studyAfter??0)-(b.studyAfter??0)||a.at-b.at)[0];
@@ -156,24 +246,28 @@ export async function investigateDisclosure(s,at,read) {
   q.studyAfter=at+day;
   q.reads=[];
   let status;
-  try {status=await investigate(lab,q,at,read);}
+  try {delete q.screen;status=await investigate(s,q,at,read);}
   catch(err) {
     lab.failures++;
-    status=q.document?'Catalog unavailable':'Document unavailable';
+    status=q.document?'Study inputs unavailable':'Document unavailable';
     q.studyAfter=at+3600000;
   }
   if(!q.document?.drivers.length && q.document) q.studyAfter=q.market.close;
-  const d=q.document,t=q.external;
+  const d=q.document,t=q.external,v=q.screen;
   lab.recent=[...lab.recent,{at,asset:q.asset,id:q.id,status,source:d?.source,accession:d?.accession,
     characters:d?.characters,industry:d?.industry,links:d?.links.map(l=>l.name),
-    drivers:d?.drivers.map(l=>l.name),checks:q.reads,quote:(t?.driver??d?.drivers[0]??d?.links[0])?.quote,
-    provider:t?.series.name,dataset:t?.series.dataset,label:t?.series.label,dates:t?.series.points.slice(-2).map(p=>p.date),
+    drivers:d?.drivers.map(l=>l.name),checks:q.reads,
+    term:v?.term,competitor:v?.competitor,peer:v?.peer,quarters:v?.quarters,rejected:v?.rejected,tested:v?.tested.length,
+    measure:v?.best && {key:v.best.key,unit:t?.series.unit,lag:v.best.lag,skill:v.best.skill,audit:v.best.audit,
+      claims:v.best.claims,estimate:t?.value,opposite:t?.alternative,qualified:t?.qualified},
+    quote:(t?.driver??d?.drivers.find(r=>r.name===v?.term)??d?.drivers[0]??d?.links[0])?.quote,
+    provider:t?.series.name,dataset:t?.series.dataset,label:t?.series.label,dates:v?.best?.dates,
     question:t?.question,registered:t?.at,graph:t?.graph.id}].slice(-8);
 }
 export function disclosureReport(lab) {
   if(!lab) return;
   const {documents,characters,failures,registered,tracks,recent}=lab;
-  return {documents,characters,failures,registered,tracks,recent,listed:lab.registry?.list.length??0,
+  return {screened:lab.screened,paired:lab.paired,documents,characters,failures,registered,tracks,recent,listed:lab.registry?.list.length??0,
     candidates:lab.producers.length,queried:lab.producers.filter(p=>p.requests).length,
     admitted:lab.producers.filter(p=>p.accepted)};
 }

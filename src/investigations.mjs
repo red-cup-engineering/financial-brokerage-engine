@@ -1,5 +1,5 @@
 import { investigateDisclosure,disclosureReport,resolveExposure } from './disclosure-study.mjs';
-export { catalogOrigin } from '@red-cup-engineering/economic-engine/statistical-catalog';
+export { catalogOrigin,treasury,labor } from '@red-cup-engineering/economic-engine/statistical-catalog';
 import { registerTopic } from './topic-study.mjs';
 import { followTopic as resolveTopic } from './topic-study.mjs';
 import { digest,unit } from './experiment.mjs';
@@ -111,7 +111,7 @@ export async function propose(s,e,market,read) {
   if(!selection) return;
   const {latest,source,period,base,baseId,cik}=e;
   const q={...selection,issuer:e.issuer,asset:market.asset,subject:market.subject,market,base,baseId,baseline:latest.growth,
-    source,cik,period,filing:latest.id,end:latest.at,at:Math.max(e.received,market.at),
+    source,cik,period,history:e.history,filing:latest.id,end:latest.at,at:Math.max(e.received,market.at),
     directory:market.directory,settlement:market.settlement};
   await investigatePublishers(s,q,read);
   if(q.at>=market.close || q.at-market.at>90000 || !(1+q.baseline>0)) return;
@@ -193,6 +193,9 @@ export function settle(s,q,outcome) {
     memory(s.methods,'Topic '+q.topic.verdict,gain);
   }
   const netMicros=binary && q.execution?.entered ? (invalid?0:Number((q.side==='yes')===Boolean(yes))*unit)-q.execution.ask-q.cost:undefined;
+  const t=q.external;
+  if(binary && t?.execution?.entered) t.exit={at,source,incomplete:Boolean(invalid),
+    netMicros:(invalid?0:Number(t.plan.yes===Boolean(yes))*unit)-t.execution.ask-q.cost};
   s.topics=s.topics.slice(-512);
   s.closed=[...s.closed,{id:q.id,asset:q.asset,external:resolveExposure(s.lab,q,outcome),outcome,results,topicResult,netMicros,execution:q.execution,exit:q.exit}].slice(-32);
   s.pending.splice(s.pending.indexOf(q),1);
@@ -201,10 +204,53 @@ export function settle(s,q,outcome) {
 export function inquiryReport(s) {
   if(!s) return;
   const {cycles,started,tests,failures,status,missed}=s;
-  return {cycles,started,tests,failures,status,missed,lab:disclosureReport(s.lab),authority:'simulation only',open:s.pending.length,
+  return {cycles,started,tests,failures,status,missed,lab:disclosureReport(s.lab),experiments:s.pending.filter(q=>q.screen && q.external).slice(-12).map(q=>({
+      asset:q.asset,at:q.external.at,status:q.external.execution?.status??(q.external.plan?'Awaiting later quote':'Awaiting market'),
+      netMicros:q.external.exit?.netMicros,incomplete:q.external.exit?.incomplete})),authority:'simulation only',open:s.pending.length,
     providers:s.providers.length,selected:s.providers.filter(p=>p.pulls).sort((a,b)=>b.last-a.last).slice(0,6),
     methods:s.methods,topics:s.topics.length,closed:s.closed.slice(-3),proxies:s.liquidity?.length??0,
     calibration:[...new Set(s.liquidity?.map(r=>r.session))].map(session=>({session,...friction(s,session)})),samples:s.delays.length,last:s.delays.at(-1),
     pending:s.pending.slice(-3).map(q=>({...q,rivals:q.rivals.map(({model,belief,residuals,...h})=>
       ({...h,equation:model.equation,count:residuals.length}))}))};
+}
+
+// One unit in a separate simulated account. Freeze an offer and a limit
+// after the experiment. Require a second quote before charging the fill.
+export function observeExperiment(s,q,tick,book) {
+  const t=q.external;
+  if(!q.screen || !t || t.exit || tick<t.at) return;
+  const binary=q.market.strike!=null;
+  const valid=book?.quoted && book.rule===q.market.rule && book.at>t.at && book.at<q.market.close &&
+    book.at>=tick && book.at-tick<240000 && (binary || book.session==='regular' && book.traded>t.at);
+  const entry=t.execution;
+  if(entry) {
+    if(binary || !entry.entered || tick-entry.at<720000) return;
+    t.exit=valid && book.at-entry.at<=1320000 && book.traded>entry.traded && book.buySize>=1?
+      {source:book.source,at:book.at,netMicros:book.bid-entry.ask-2*q.cost}:
+      {at:tick,incomplete:true,netMicros:-entry.ask-q.cost};
+    return;
+  }
+  if(!t.qualified) {t.execution={entered:false,status:'Failed historical check'};return;}
+  if(!t.plan) {
+    if(tick-t.at>day || tick>=q.market.close) {t.execution={entered:false,status:'No fresh entry market'};return;}
+    if(!valid) return;
+    const yes=!binary || t.value>=book.mid;
+    const ask=yes?book.ask:unit-book.bid;
+    const fair=binary ? Math.floor(unit*(yes?t.value:1-t.value)):
+      Math.floor((book.ask+book.bid)/2*(1+t.value)/(1+q.baseline));
+    const reserve=friction(s,book.session,ask).reserve;
+    t.plan={at:book.at,source:book.source,yes,ask,traded:book.traded,fair,reserve,
+      limit:Math.min(ask,fair-reserve-q.cost*(binary?1:2))};
+    if(t.plan.limit<ask) t.execution={entered:false,status:'Costs exceed estimated edge'};
+    return;
+  }
+  const p=t.plan;
+  if(!valid || book.at<=p.at || book.at-p.at>600000 || !binary && book.traded<=p.traded) {
+    t.execution={entered:false,status:'No comparable later quote'};
+    return;
+  }
+  const ask=p.yes?book.ask:unit-book.bid;
+  const size=p.yes?book.sellSize:book.buySize;
+  const entered=ask<=p.limit && size>=1;
+  t.execution={at:book.at,source:book.source,traded:book.traded,ask,size,entered,status:entered?'Simulated one unit':'Price or size changed'};
 }
