@@ -3,7 +3,6 @@ import { directory,datasets,observations,officialSources,officialObservations,hi
 import { relationships } from './mechanisms.mjs';
 import { digest } from './experiment.mjs';
 
-import { identifiesIssuer } from './publisher-research.mjs';
 import { screen } from './measurement-study.mjs';
 import { factsUrl,issuerEvidence } from '@red-cup-engineering/issuer-research-media-service/economic-drivers';
 
@@ -174,10 +173,9 @@ export function comparisons(s,q) {
   const peers=[];
   for(const r of s.pending) {
     if(r.cik===q.cik) continue;
-    const lead=q.document.links.find(l=>['supplier','customer','competition'].includes(l.name) &&
-      identifiesIssuer(r,l.quote));
+    const lead=s.network?.links.find(l=>l.id===q.id && l.cik===r.cik);
     const match=/^\d{4}$/u.test(sic) && sic!=='0000' && sic===(r.document?.sic??r.industryCode);
-    if(lead||match) peers.push({r,reason:lead?'Identified in '+lead.name+' passage':'Industry control '+sic,lead,
+    if(lead||match) peers.push({r,reason:lead?'Reported '+lead.role:'Industry control '+sic,lead,
       broad:/\b(?:nec|not elsewhere classified|miscellaneous|other services)\b/iu.test(q.document.industry??'')||sic.endsWith('9')});
   }
   return peers.sort((a,b)=>Number(!!b.lead)-Number(!!a.lead)||a.r.cik-b.r.cik);

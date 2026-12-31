@@ -80,6 +80,12 @@ function shortlist(s,lab,at) {
       }).sort((a,b)=>b.left.score+b.right.score-a.left.score-a.right.score).slice(0,3);
       if(!links.length) continue;
       const value=priority(q,r,lab);
+      const family=lead?'Named':'Industry';
+      const experience=s.network?.methods[family+' / linked']?.quarters??[];
+      const weight=experience.reduce((sum,g)=>sum+g.sum/g.n,0)/(experience.length+8);
+      // Keep exploring both methods. Only forward outcomes influence the queue.
+      value.methodWeight=1+weight;
+      value.score*=value.methodWeight*(lead?2:1);
       if(Number.isFinite(value.score)) rows.push({key,q,r,links,reason,lead,broad,value,from:r.market.ticker,to:q.market.ticker});
     }
   }
@@ -159,7 +165,7 @@ export async function investigateTransfers(s,at,read,archive) {
     const edges=[[r,left],[q,right]].flatMap(([issuer,passage])=>[
       ['CIK/'+issuer.cik,'exposed','Exposure/'+choice.exposure,passage.source],
       ['CIK/'+issuer.cik,'reports','Concept/'+tag,issuer.source]]);
-    if(lead) edges.push(['CIK/'+q.cik,'mentions','CIK/'+r.cik,q.document.source]);
+    if(lead) edges.push(['CIK/'+q.cik,'mentions','CIK/'+r.cik,lead.source]);
     edges.push(['Model/'+proposal.result,'tests','Concept/'+tag,proposal.source]);
     const graph=relationships(q,edges);
     const study={id:q.id,key,asset:q.asset,from,to,cik:q.cik,peer:r.cik,at:received,sic:q.document.sic,

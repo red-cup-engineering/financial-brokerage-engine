@@ -5,7 +5,7 @@ import { createSignGraph,querySignGraph } from '@red-cup-engineering/signgraph/s
 
 const type=defineSchemaType({$id:'https://schemas.561.group/financial/EconomicEntity.json',
   type:'string',title:'Economic entity',description:'Scoped identifier in an issuer investigation'});
-const relations=['issues','reports','tests','competes','mentions','quotes','settles','investigates','exposed','measures','challenges'].map(id=>({
+const relations=['reportsSupplyTo','owesDeliveryTo','issues','reports','tests','competes','mentions','quotes','settles','investigates','exposed','measures','challenges'].map(id=>({
   id,subjectTypes:[type.id],objectTypes:[type.id],witnessTypes:[type.id]}));
 
 // Keep the edges with their witnesses, so a later investigation can

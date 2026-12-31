@@ -86,8 +86,11 @@ export async function observePolicies(s,at,read,archive,quote,open=true,daily) {
     const q=s.pending.find(q=>q.id===t.id);
     if(!q) continue;
     const binary=q.market.strike!=null,yes=q.side==='yes';
+    const shock=s.network?.trials.find(c=>c.id===q.id && c.peer===t.peer);
     const p=t.policy??={at,binary,yes,rule:q.market.rule,cost:q.cost,close:q.market.close,
-      accept:!t.test.reasons.length && t.witness.verdict==='Consistent direction' &&
+      shock:shock?.key,accept:(!!shock && shock.test.stable &&
+        shock.test.losses.linked<Math.min(shock.test.losses.common,shock.test.losses.placebo,shock.test.losses.flat,shock.test.losses.local)) &&
+        !t.test.reasons.length && t.witness.verdict==='Consistent direction' &&
         (yes?t.test.future.a.y>0:t.test.future.a.y<0),due:at,
       deadline:Math.min(at+5*day,q.market.close),status:'Awaiting entry'};
     if(p.done || p.at>=at || at<p.due || binary && p.entry) continue;

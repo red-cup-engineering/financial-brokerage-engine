@@ -5,7 +5,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 const encode = value => Buffer.from(JSON.stringify(value));
 const check = (ok, error) => { if (!ok) throw new Error(error); };
 const MiB = 1048576;
-const format = 30;
+const format = 31;
 const modelEndpoint='http://127.0.0.1:18174/v1/chat/completions';
 
 // The only non-GET resource is a local, credential-free inference call.
@@ -57,8 +57,8 @@ function* earlierSamples(tape,prev,disclosures=false) {
     check(prior.seq===r.seq-1 && prior.venue===r.venue,'invalid-study-parent');
     r={ ...prior,id:r.previous };
   }
-  for (const { id,pages,time } of samples.reverse()) yield {
-    id,time,pages,decode:page=>page.format==='bytes' ? readBlob(tape.root,page.id) : load(tape,page.id)
+  for (const { id,pages,time,state } of samples.reverse()) yield {
+    id,time,pages,snapshot:()=>load(tape,state),decode:page=>page.format==='bytes' ? readBlob(tape.root,page.id) : load(tape,page.id)
   };
 }
 function inputs(tape, prev, at, read) {
