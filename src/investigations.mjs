@@ -8,17 +8,23 @@ export { indexOrigin,publisher } from '@red-cup-engineering/newswire-engine/sour
 
 const day=86400000;
 const iso=ms=>new Date(ms).toISOString();
-export function resumeInquiries(previous) {
+export function resumeInquiries(previous,at) {
   const state=structuredClone(previous??{version:1,cycles:0,tests:0,started:0,methods:[],providers:[],pending:[],
     closed:[],delays:[],missed:0,failures:0,topics:[],seen:[]});
+  if(at && state.liquidity) state.liquidity=state.liquidity.filter(d=>at-d.at<7*day);
   state.cycles++;
   return state;
 }
 
 // Separate observed quote revisions from historical price proxies.
 export function observeLiquidity(s,changes) {
-  const eligible=changes.filter(d=>Number.isFinite(d.bps) && Math.abs(d.bps)<=2500 && d.source);
-  s.liquidity=[...(s.liquidity??[]),...eligible].slice(-1024);
+  const rows=new Map();
+  for(const d of [...(s.liquidity??[]),...changes]) {
+    if(!Number.isFinite(d.bps) || !d.source) continue;
+    const key=d.key?JSON.stringify([d.session,d.key,d.at]):rows.size;
+    rows.set(key,d);
+  }
+  s.liquidity=[...rows.values()].slice(-1024);
 }
 
 export function friction(s,session,offer=unit) {
@@ -158,7 +164,8 @@ export function inquiryReport(s) {
   const {cycles,started,tests,failures,status,missed}=s;
   return {cycles,started,tests,failures,status,missed,authority:'simulation only',open:s.pending.length,
     providers:s.providers.length,selected:s.providers.filter(p=>p.pulls).sort((a,b)=>b.last-a.last).slice(0,6),
-    methods:s.methods,topics:s.topics.length,closed:s.closed.slice(-3),proxies:s.liquidity?.length??0,samples:s.delays.length,last:s.delays.at(-1),
+    methods:s.methods,topics:s.topics.length,closed:s.closed.slice(-3),proxies:s.liquidity?.length??0,
+    calibration:[...new Set(s.liquidity?.map(r=>r.session))].map(session=>({session,...friction(s,session)})),samples:s.delays.length,last:s.delays.at(-1),
     pending:s.pending.slice(-3).map(q=>({...q,rivals:q.rivals.map(({model,belief,residuals,...h})=>
       ({...h,equation:model.equation,count:residuals.length}))}))};
 }
