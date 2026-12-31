@@ -1,3 +1,5 @@
+import { measuredPair } from '@red-cup-engineering/economic-engine/statistical-catalog';
+import { supportsExposure } from '@red-cup-engineering/issuer-research-media-service/primary-document';
 import { investigateSource } from './source-research.mjs';
 import { estimate } from './economic-research.mjs';
 import { digest } from './experiment.mjs';
@@ -13,12 +15,10 @@ const mechanisms={
   'industrial production':['Competitors add excess supply','Utilization reflects stronger orders']
 };
 
-// Screen revised vintages for hypotheses only. Compare the same consecutive
-// fiscal quarters. A missing month never becomes a zero or an adjacent lag.
 function impulse(series,r,lag) {
-  const m=new Date(r.at),month=m.getUTCFullYear()*12+m.getUTCMonth()-lag;
-  const now=series.points.find(p=>p.month===month),prior=series.points.find(p=>p.month===month-3);
-  if(!now||!prior||now.end>r.available||prior.end>=now.end) return;
+  const pair=measuredPair(series,r,lag);
+  if(!pair) return;
+  const [prior,now]=pair;
   return series.unit==='percent'?now.value-prior.value:prior.value>0?now.value/prior.value-1:undefined;
 }
 
@@ -89,7 +89,7 @@ export function screen(s,q,driver,series,peer,at) {
     const exposure=q.document.drivers.find(d=>d.name===z.term);
     const foreignOnly=/\b(?:Europe|Asia|China|Brazil|India|Canada|Mexico|Japan|foreign markets)\b/iu.test(exposure?.quote) &&
       !/United States|domestic|U\.S\./iu.test(exposure.quote);
-    if((foreignOnly && z.term!=='exchange rate') || !q.document.drivers.some(d=>d.name===z.term)||z.frequency!=='monthly'||z.geography!=='US'||z.at>at||!z.unit||
+    if((foreignOnly && z.term!=='exchange rate') || !exposure||!supportsExposure(exposure)||z.frequency!=='monthly'||z.geography!=='US'||z.at>at||!z.unit||
       z.points.at(-1).end>at||at-z.points.at(-1).end>75*day) {result.rejected++;continue;}
     for(const lag of [1,2,4]) {
       const key=[z.term,z.provider,z.dataset,z.series,lag].join('/');
@@ -122,12 +122,12 @@ export function screen(s,q,driver,series,peer,at) {
   const conditions=item.interaction?' when '+peer.issuer+' sales growth '+(peerChanges.at(-1)>0?'accelerates':'slows'):'';
   const claims=explanations.map((text,i)=>({text:text+conditions,evidence:(i?offset:pressure)?.quote}));
   const opposite=outcome(q,counter,residuals);
-  const end=new Date(q.end),month=end.getUTCFullYear()*12+end.getUTCMonth()-item.lag;
-  const measured=z.points.filter(p=>p.month===month||p.month===month-3);
+  const measured=measuredPair(z,history.at(-1),item.lag);
+  if(z.editions) result.vintage='historical macro editions';
   const dates=measured.map(p=>p.date);
   result.best={...item,delta,counter,dates,measured,model,lineage,vintage,sign,claims,opposite,
     question:'Does '+z.label+' at a '+item.lag+'-month lag'+(item.interaction?' combined with '+peer.issuer+' sales growth':'')+
       ' predict the next report better than '+(item.interaction?'the same measure alone':competing?.item.label??'unchanged sales growth')+'?',
-    series:{...z,points:z.points.slice(-4)},features:digest([x,history.map(r=>r.id)])};
+    series:{...z,points:z.points.slice(-4).map(({editions,...point})=>point)},features:digest([x,history.map(r=>r.id)])};
   return result;
 }

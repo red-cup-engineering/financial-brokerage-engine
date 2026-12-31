@@ -5,7 +5,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 const encode = value => Buffer.from(JSON.stringify(value));
 const check = (ok, error) => { if (!ok) throw new Error(error); };
 const MiB = 1048576;
-const format = 24;
+const format = 25;
 
 function load(tape,id) { return JSON.parse(readBlob(tape.root,id)); }
 function save(tape,bytes) { return saveBlob(tape.root,bytes); }

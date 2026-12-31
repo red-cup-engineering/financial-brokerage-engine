@@ -66,7 +66,10 @@ export function investigateSource(s,key,rows,asOf) {
   const reduction=batch=>Math.min(mse(batch),mse(batch,local))-mse(batch,model);
   if(!(loss>0)) return;
   const skill=reduction(validation)/loss;
-  const holdout={n:audit.length,first:audit[0].at,last:audit.at(-1).at,reduction:reduction(audit)};
+  // Freeze the winner first. Check how much of the apparent improvement
+  // disappears if any one reserved quarter is removed. Never re-rank on it.
+  const holdout={n:audit.length,first:audit[0].at,last:audit.at(-1).at,reduction:reduction(audit),
+    weakest:Math.min(...audit.map((_,i)=>reduction(audit.filter((_,j)=>i!==j))))};
   const forecast=estimate(model,x);
   const residuals=validation.map(({rows:[r]})=>r.target-estimate(model,r.x));
   return {key,model,lineage,forecast,residuals,skill,holdout,x,scale:[dx,dy],current:current.at,

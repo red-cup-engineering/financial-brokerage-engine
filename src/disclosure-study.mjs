@@ -1,5 +1,5 @@
 import { acquireReport,supportsExposure } from '@red-cup-engineering/issuer-research-media-service/primary-document';
-import { directory,datasets,observations,officialSources,officialObservations } from '@red-cup-engineering/economic-engine/statistical-catalog';
+import { directory,datasets,observations,officialSources,officialObservations,historicalSource,measuredPair } from '@red-cup-engineering/economic-engine/statistical-catalog';
 import { relationships } from './mechanisms.mjs';
 import { digest } from './experiment.mjs';
 
@@ -45,7 +45,7 @@ export function registerExposure(lab,q,driver,study,at) {
   const graph=relationships(q,links);
   if(primary) track.open=id;
   return {id,at,primary,series,driver,graph,delta,value,alternative,control:benchmark(q),rivals,question,
-    qualified:best.skill>0 && best.audit.reduction>0 && value!==alternative &&
+    qualified:best.skill>0 && best.audit.reduction>0 && best.audit.weakest>0 && value!==alternative &&
       (!study.withoutPeer || best.audit.reduction>study.withoutPeer.audit.reduction),
     falsifier:'Beat unchanged growth or the contract midpoint, both issuer models, the opposing prediction and any peer model.'};
 }
@@ -73,17 +73,11 @@ export function resolveExposure(lab,q,outcome) {
   }
   if(valid && q.screen) {
     const baseline=loss(trial.control);
-    for(const test of q.screen.tested) {
-      const err=loss(test.prediction);
-      const record=lab.learning.find(r=>r.key===test.key)??{key:test.key,n:0,sum:0};
-      record.n++;
-      record.sum+=(baseline-err)/(baseline+err+1e-12);
-      lab.learning=[...lab.learning.filter(r=>r!==record),record].slice(-512);
-    }
+    for(const test of q.screen.tested) learn(lab,test,baseline,loss);
   }
   const provider=lab.producers.find(p=>p.code===trial.series.provider);
   if(provider && valid && trial.value!==trial.alternative) {provider.results++;provider.sum+=gain;}
-  return {id:trial.id,primary:trial.primary,valid,model,target,gain,execution:trial.execution,exit:trial.exit,source:outcome.source,at:outcome.at};
+  return {id:trial.id,primary:trial.primary,valid,model,target,gain,challenge:scoreChallenge(lab,q,outcome,y),execution:trial.execution,exit:trial.exit,source:outcome.source,at:outcome.at};
 }
 
 function producer(lab,item) {
@@ -97,28 +91,42 @@ function producer(lab,item) {
 
 // Direct sources have independent failure and refresh clocks. Reserve at
 // most two attempts per series per UTC day on each configuration.
-async function acquire(lab,q,driver,at,read) {
+async function direct(lab,items,reads,at,read) {
   const pool=[];
-  for(const item of q.document.drivers.flatMap(d=>officialSources(d.name,at))) {
+  for(const item of items) {
     const p=producer(lab,item),key=item.provider+'/'+item.dataset;
     const check={provider:p.code,dataset:item.dataset,term:item.term};
-    q.reads.push(check);
+    reads.push(check);
     let entry=lab.direct[key];
     if(!entry || at>=entry.retry) {
       const today=Math.floor(at/day),attempts=entry?.today===today?entry.attempts+1:1;
+      const previous=entry;
       entry=lab.direct[key]={today,attempts,retry:attempts>=2?(today+1)*day:at+day/2};
       p.requests++;
       try {
-        const page=await read(item.url,item.provider==='UST'?'bytes':undefined);
-        entry.source=page.id;
+        const page=await read(item.url,item.editions||item.provider==='UST'?'bytes':undefined);
         entry.series=officialObservations(page,item);
-        if(entry.series.length) p.accepted++;
-      } catch {lab.failures++;}
+        if(!entry.series.length) throw Error('empty-series');
+        entry.source=page.id;
+        p.accepted++;
+      } catch {
+        lab.failures++;
+        check.failed=true;
+        if(previous?.series?.length && at-previous.series[0].at<2*day) {
+          entry.series=previous.series;
+          entry.source=previous.source;
+        }
+      }
     }
     check.source=entry.source;
     if(entry.series) pool.push(...entry.series);
     else check.failed=true;
   }
+  return pool;
+}
+
+async function acquire(lab,q,driver,at,read) {
+  const pool=await direct(lab,q.document.drivers.flatMap(d=>officialSources(d.name,at)),q.reads,at,read);
   try {
     if(!lab.registry || at-lab.registry.at>=day) lab.registry=await directory(read);
     let search=lab.cache[driver.name];
@@ -220,6 +228,81 @@ async function investigate(s,q,at,read) {
   lab.registered++;
   return q.external.primary?'Primary comparison registered':'Exploratory comparison';
 }
+// One later, separately timestamped challenge per issuer forecast. The
+// revised run cannot influence the choice of driver, lag or registration.
+// Use the same procedure and quarters for both runs. A challenge has no
+// execution route and cannot replace a primary or reset its evidence.
+async function challenge(s,at,read) {
+  const lab=s.lab;
+  const candidates=s.pending.filter(q=>q.external && !q.challenge && q.history &&
+    at>q.external.at && at<q.market.close && (q.retryArchive??0)<=at && q.document?.drivers.some(d=>historicalSource(d.name)));
+  const q=candidates.sort((a,b)=>a.external.at-b.external.at)[0];
+  if(!q) return;
+  const leads=q.document.drivers.map(d=>historicalSource(d.name)).filter(Boolean);
+  const checks=[];
+  const pool=await direct(lab,leads,checks,at,read);
+  const received=Math.max(at,...pool.map(z=>z.at));
+  const log=lab.revisions??={registered:0,scored:0,missing:0,gain:0,recent:[]};
+  q.retryArchive=at+day;
+  const row={asset:q.asset,at:received,checks,status:'No matching observations'};
+  if(pool.length && received<q.market.close) {
+    const driver=q.document.drivers[0];
+    const study=screen(s,q,driver,pool,null,received);
+    const best=study.best;
+    row.tested=study.tested.length;
+    row.status='No aligned comparison';
+    if(best) {
+      const z=pool.find(r=>r.series===best.series.series);
+      const revised=screen(s,q,driver,[{...z,editions:false,series:z.series+'-revised'}],null,received);
+      const matching=revised.tested.find(t=>t.lag===best.lag);
+      if(matching) {
+        const pairs=q.history.slice(-study.quarters).map(r=>measuredPair(z,r,best.lag));
+        const changed=pairs.filter(pair=>pair.some(p=>p.value!==p.revised)).length;
+        const flipped=pairs.filter(([a,b])=>(b.value-a.value)*(b.revised-a.revised)<0).length;
+        const id=digest([q.id,received,best,matching,pairs]);
+        q.challenge={id,at:received,best,matching,pairs,changed,flipped,original:q.external.id};
+        Object.assign(row,{id,status:'Awaiting release',key:best.key,label:z.label,lag:best.lag,
+          estimate:best.prediction,revised:matching.prediction,original:q.external.value,
+          changed,flipped,n:pairs.length,weakest:best.audit.weakest});
+        log.registered++;
+      }
+    }
+  }
+  log.recent=[...log.recent,row].slice(-10);
+}
+
+function scoreChallenge(lab,q,outcome,y) {
+  const c=q.challenge;
+  if(!c) return;
+  const log=lab.revisions;
+  const valid=!outcome.invalid && outcome.source && Number.isFinite(y) &&
+    outcome.published>c.at && outcome.at>=outcome.published;
+  const row=log.recent.find(r=>r.id===c.id);
+  if(row) row.status=valid?'Scored':'Missing or late';
+  if(!valid) {
+    log.missing++;
+    return {id:c.id,valid:false};
+  }
+  const loss=x=>(y-x)**2;
+  const historical=loss(c.best.prediction),revised=loss(c.matching.prediction);
+  const original=loss(q.external.value);
+  const gain=(revised-historical)/(revised+historical+1e-12);
+  log.scored++;
+  log.gain+=gain;
+  // One update per measure and target, even if the primary screened it.
+  if(!q.screen?.tested.some(t=>t.key===c.best.key))
+    learn(lab,c.best,loss(benchmark(q)),loss);
+  return {id:c.id,valid:true,historical,revised,original,gain};
+}
+
+function learn(lab,test,baseline,loss) {
+  const err=loss(test.prediction);
+  const record=lab.learning.find(r=>r.key===test.key)??{key:test.key,n:0,sum:0};
+  record.n++;
+  record.sum+=(baseline-err)/(baseline+err+1e-12);
+  lab.learning=[...lab.learning.filter(r=>r!==record),record].slice(-512);
+}
+
 export async function investigateDisclosure(s,at,read) {
   const lab=s.lab??={version:3,learning:[],direct:{},screened:0,paired:0,documents:0,characters:0,failures:0,registered:0,tracks:[],
     producers:[],attempts:{},lookups:{},cache:{},recent:[]};
@@ -253,6 +336,7 @@ export async function investigateDisclosure(s,at,read) {
     }
     lab.version=4;
   }
+  await challenge(s,at,read);
   const q=s.pending.filter(q=>!q.external && q.at<at && at<q.market.close && (q.studyAfter??0)<=at)
     .sort((a,b)=>(a.studyAfter??0)-(b.studyAfter??0)||a.at-b.at)[0];
   if(!q) return;
@@ -272,7 +356,7 @@ export async function investigateDisclosure(s,at,read) {
     drivers:d?.drivers.map(l=>l.name),checks:q.reads,
     term:v?.term,withoutPeer:v?.withoutPeer,competitor:v?.competitor,peer:v?.peer,quarters:v?.quarters,rejected:v?.rejected,tested:v?.tested.length,
     measure:v?.best && {key:v.best.key,unit:t?.series.unit,lag:v.best.lag,skill:v.best.skill,audit:v.best.audit,
-      claims:v.best.claims,estimate:t?.value,opposite:t?.alternative,qualified:t?.qualified},
+      vintage:v.vintage,claims:v.best.claims,estimate:t?.value,opposite:t?.alternative,qualified:t?.qualified},
     quote:(t?.driver??d?.drivers.find(r=>r.name===v?.term)??d?.drivers[0]??d?.links[0])?.quote,
     provider:t?.series.name,dataset:t?.series.dataset,label:t?.series.label,dates:v?.best?.dates,
     question:t?.question,registered:t?.at,graph:t?.graph.id}].slice(-8);
@@ -280,7 +364,7 @@ export async function investigateDisclosure(s,at,read) {
 export function disclosureReport(lab) {
   if(!lab) return;
   const {documents,characters,failures,registered,tracks,recent}=lab;
-  return {screened:lab.screened,paired:lab.paired,documents,characters,failures,registered,tracks,recent,listed:lab.registry?.list.length??0,
+  return {revisions:lab.revisions,screened:lab.screened,paired:lab.paired,documents,characters,failures,registered,tracks,recent,listed:lab.registry?.list.length??0,
     candidates:lab.producers.length,queried:lab.producers.filter(p=>p.requests).length,
     admitted:lab.producers.filter(p=>p.accepted)};
 }
