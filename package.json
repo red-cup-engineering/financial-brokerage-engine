@@ -21,7 +21,8 @@
     "./account-authority": "./src/account-authority.mjs",
     "./principal-contract": "./src/principal-contract.mjs",
     "./account-observation": "./src/account-observation.mjs",
-    "./bars": "./src/bars.mjs"
+    "./bars": "./src/bars.mjs",
+    "./investigations": "./src/investigations.mjs"
   },
   "scripts": {
     "check": "node --check src/engine.mjs",
@@ -50,7 +51,8 @@
     "@red-cup-engineering/signcraft": "0.11.1",
     "@red-cup-engineering/transaction-cost-replay-service": "0.1.5-dev.0",
     "@red-cup-engineering/causal-market-panel-assay-service": "0.1.5-dev.0",
-    "@red-cup-engineering/return-risk-feature-measurement-service": "0.1.4-dev.0"
+    "@red-cup-engineering/return-risk-feature-measurement-service": "0.1.4-dev.0",
+    "@red-cup-engineering/newswire-engine": "0.1.4-dev.0"
   },
   "files": [
     "src/"

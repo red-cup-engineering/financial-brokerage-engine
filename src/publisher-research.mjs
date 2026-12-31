@@ -1,0 +1,85 @@
+import { indexedStories,searchIndex } from '@red-cup-engineering/newswire-engine/sources/publisher-index';
+import { digest } from './experiment.mjs';
+
+const words=s=>s.toLowerCase().match(/[a-z]{3,}/gu)??[];
+const common=new Set(words('for the and has its who are but his her our how can new over through before more stock stocks shares price news quarter third fourth first second investors earnings report results financial analyst revenue market should will this that says after with from over billion million could company today why what their about more amid under forecast update group announces inc corporation nasdaq nyse'));
+const similarity=(a,b)=>a.filter(v=>b.includes(v)).length/Math.max(a.length,b.length);
+const affinity=(h,terms)=>words(h.query+' '+h.claim.replace(/^.*?may reflect /u,'').split('.')[0])
+  .filter(w=>!common.has(w)&&terms.some(t=>t.slice(0,5)===w.slice(0,5))).length;
+
+export function providers(s,host) {
+  let p=s.providers.find(v=>v.host===host);
+  if(!p) {
+    p={host,found:s.cycles,pulls:0,hits:0,outcomes:0,skill:0};
+    s.providers.push(p);
+  }
+  return p;
+}
+
+// Learn a two-word topic from distinct publishers. Echoes of the same
+// syndicated title contribute once. This is a search lead, never a fact.
+export function topics(stories,subject) {
+  const skip=new Set([...common,...words(subject)]),pairs=new Map(),seen=[];
+  for(const story of stories) {
+    const terms=[...new Set(words(story.title).filter(w=>!skip.has(w)))];
+    if(terms.length<2 || seen.some(r=>similarity(r,terms)>=0.8)) continue;
+    seen.push(terms);
+    const all=words(story.title);
+    for(const [i,w] of all.entries()) {
+      if(!i||skip.has(w)||skip.has(all[i-1])) continue;
+      const pair=all[i-1]+' '+w;
+      if(!pairs.has(pair)) pairs.set(pair,new Set());
+      pairs.get(pair).add(story.host);
+    }
+  }
+  return [...pairs].filter(([,hosts])=>hosts.size>1).sort((a,b)=>b[1].size-a[1].size||a[0].localeCompare(b[0]))
+    .slice(0,4).map(([phrase,hosts])=>({phrase,hosts:[...hosts]}));
+}
+
+export async function investigatePublishers(s,q,read) {
+  const queries=[];
+  async function search(site,terms=[]) {
+    const url=searchIndex(q.subject,{site,terms});
+    const log={site,terms,url}; queries.push(log);
+    try {
+      const page=await read(url,'bytes');
+      Object.assign(log,{source:page.id,at:page.at});
+      q.at=Math.max(q.at,page.at);
+      const rows=indexedStories(page,site).filter(r=>words(q.subject).some(w=>w.length>=3&&words(r.title).includes(w)));
+      log.count=rows.length;
+      return rows;
+    } catch {log.failed=true;return [];}
+  }
+  const stories=await search();
+  const candidates=[...new Set([...(q.settlement??[]),...stories.map(r=>r.host)])];
+  const score=p=>(p.hits+1)/(p.pulls+2)+p.skill/(p.outcomes+5)+(s.cycles-(p.last??0))*0.005;
+  const ranked=candidates.map(host=>providers(s,host)).sort((a,b)=>
+    Number(!b.pulls)-Number(!a.pulls)||score(b)-score(a));
+  q.topics=topics(stories,q.subject);
+  q.publishers=candidates.length;
+  // Ask one of the newly identified publishers for an independent
+  // observation and commission a search specific to each explanation.
+  const p=ranked.find(v=>q.topics[0]?.hosts.includes(v.host))??ranked[0];
+  if(p) {
+    const rows=await search(p.host,q.topics.length?[q.topics[0].phrase]:[]);
+    p.pulls++;p.last=s.cycles;
+    if(rows.length) p.hits++;
+    stories.push(...rows);
+  }
+  const seen=[];
+  for(const h of q.rivals) {
+    const extra=await search(undefined,[h.query]);
+    h.leads=[];
+    for(const r of [...extra,...stories]) {
+      const terms=[...new Set(words(r.title).filter(w=>!common.has(w)))];
+      if(!affinity(h,terms)||seen.some(v=>similarity(v,terms)>=0.8)||h.leads.some(v=>v.host===r.host)) continue;
+      seen.push(terms);
+      providers(s,r.host);
+      const topic=q.topics.find(t=>r.title.toLowerCase().includes(t.phrase))?.phrase;
+      h.leads.push({id:digest(r.title),host:r.host,reported:r.reported,received:r.received,source:r.source,topic});
+      if(h.leads.length>=3) break;
+    }
+  }
+  q.queries=queries;
+  s.providers=s.providers.sort((a,b)=>(b.last??b.found)-(a.last??a.found)).slice(0,512);
+}

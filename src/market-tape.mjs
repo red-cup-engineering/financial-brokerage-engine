@@ -5,7 +5,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 const encode = value => Buffer.from(JSON.stringify(value));
 const check = (ok, error) => { if (!ok) throw new Error(error); };
 const MiB = 1048576;
-const format = 18;
+const format = 19;
 
 function load(tape,id) { return JSON.parse(readBlob(tape.root,id)); }
 function save(tape,bytes) { return saveBlob(tape.root,bytes); }
@@ -90,8 +90,14 @@ function capture(adapter, ctx, pages, clock, tape, fetchImpl) {
     total += n;
     check(at >= sent, 'clock');
     const id = save(tape, bytes);
+    let data;
+    try {data=format==='bytes'?bytes:JSON.parse(bytes);}
+    catch (error) {
+      pages.push({url:url.href,sent,at,id,format,failed:true});
+      throw error;
+    }
     pages.push({ url: url.href, sent, at, id, format });
-    return { data: format === 'bytes' ? bytes : JSON.parse(bytes), at, id };
+    return { data, at, id };
   };
 }
 
@@ -148,7 +154,7 @@ export async function verifyTape({ file, adapter }) {
     // Previous releases are immutable checkpoints. Their own binaries
     // reproduce those decisions. Verify every referenced object here too.
     if (r.version < format) {
-      for (const page of r.pages) if (!page.failed) readBlob(tape.root,page.id);
+      for (const page of r.pages) if (page.id) readBlob(tape.root,page.id);
       for (const id of [r.catalog,r.state]) if (id) readBlob(tape.root,id);
       archived++;
       prev = { ...r,id:row.record };
@@ -162,7 +168,7 @@ export async function verifyTape({ file, adapter }) {
         throw Error('source-mismatch');
       }
       last = p.at;
-      if (p.failed) throw Error('provider-failure');
+      if (p.failed) {if(p.id) readBlob(tape.root,p.id);throw Error('provider-failure');}
       try { return { data: format === 'bytes' ? readBlob(tape.root,p.id) : load(tape,p.id), at: p.at, id: p.id }; }
       catch (err) { bad = true; throw err; }
     };
