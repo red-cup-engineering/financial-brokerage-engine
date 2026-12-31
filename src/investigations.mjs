@@ -1,3 +1,5 @@
+import { valueReport } from './path-value.mjs';
+export { testValue } from './path-value.mjs';
 import { followPaths,pathReport } from './path-study.mjs';
 import { investigateDisclosure,disclosureReport,resolveExposure } from './disclosure-study.mjs';
 export { catalogOrigin,treasury,labor,philadelphia } from '@red-cup-engineering/economic-engine/statistical-catalog';
@@ -206,7 +208,7 @@ export function settle(s,q,outcome) {
 export function inquiryReport(s) {
   if(!s) return;
   const {cycles,started,tests,failures,status,missed}=s;
-  return {cycles,started,tests,failures,status,missed,paths:pathReport(s.paths),lab:disclosureReport(s.lab),experiments:s.pending.filter(q=>q.screen && q.external).slice(-12).map(q=>({
+  return {cycles,started,tests,failures,status,missed,values:valueReport(s.values),paths:pathReport(s.paths),lab:disclosureReport(s.lab),experiments:s.pending.filter(q=>q.screen && q.external).slice(-12).map(q=>({
       asset:q.asset,at:q.external.at,status:!q.external.qualified?'Historical checks failed':q.external.execution?.status??(q.external.plan?'Awaiting later quote':q.quoteCheck?.status??'Awaiting market'),
       netMicros:q.external.exit?.netMicros,incomplete:q.external.exit?.incomplete})),authority:'simulation only',open:s.pending.length,
     providers:s.providers.length,selected:s.providers.filter(p=>p.pulls).sort((a,b)=>b.last-a.last).slice(0,6),

@@ -1,24 +1,16 @@
-import { causalPassages } from '@red-cup-engineering/issuer-research-media-service/primary-document';
+import { audit,model,enroll,evaluatePolicy,reviewPaths } from './path-review.mjs';
+import { causalPassages,reportedEffect } from '@red-cup-engineering/issuer-research-media-service/primary-document';
 import { statementPanel } from '@red-cup-engineering/issuer-research-media-service/filing-history';
 import { factsUrl } from '@red-cup-engineering/issuer-research-media-service/economic-drivers';
 import { createBeliefRecord,reviseBeliefRecord } from '@red-cup-engineering/trading-belief-service';
-import { digest,fit } from './experiment.mjs';
+import { digest } from './experiment.mjs';
 import { relationships } from './mechanisms.mjs';
 import { mean } from './economic-research.mjs';
 
 const day=86400000;
-const train=[0,1,2,3,4,5,6,7],select=[9,10,11],audit=[13,14,15];
+const select=[9,10,11];
 const series=fn=>Array.from({length:18},(_,i)=>fn(i));
 const loss=(a,b)=>(a-b)**2;
-const scale=xs=>Math.sqrt(mean(train.map(i=>xs[i]**2)))||1;
-
-function model(columns,target) {
-  const units=columns.map(scale);
-  const row=i=>[1,...columns.map((c,j)=>c[i]/units[j])];
-  const beta=fit(train.map(i=>({x:row(i),target:target[i],prior:0})),units.length+1);
-  const predict=x=>beta[0]+x.reduce((s,v,i)=>s+beta[i+1]*v/units[i],0);
-  return {beta,units,predict,at:i=>predict(columns.map(c=>c[i]))};
-}
 function skill(indices,target,forecast,control) {
   const err=f=>mean(indices.map(i=>loss(target[i],f(i))));
   const reference=Math.min(err(control),err(()=>0));
@@ -65,6 +57,9 @@ export function discoverPaths(lab,q,page,at,document) {
   const pool=candidates(q,fields,hits);
   const g=events.map(r=>100*r.growth),sales=g.slice(2).map((v,i)=>v-g[i]);
   const local=model([g],sales);
+  const priorFailures=new Map();
+  for(const r of lab.challenges??[]) if(r.at<at)
+    priorFailures.set(r.key,(priorFailures.get(r.key)??0)+1);
   let best,tests=0;
   for(const m of pool) {
     const target=m.values.slice(1);
@@ -79,9 +74,13 @@ export function discoverPaths(lab,q,page,at,document) {
       const first=skill(select,target,i=>estimate[i],own.at);
       const second=skill(select,sales,i=>outcome[i],local.at);
       const prior=memory(lab,key(x,m));
-      const rank=Math.min(first,second)+prior;
+      const effect=reportedEffect(x.link,m);
+      const conflicts=effect.denied || effect.accounting || effect.sign===-Math.sign(eq.beta[2]);
+      const grounded=effect.linked && !conflicts;
+      const failures=priorFailures.get(key(x,m))??0;
+      const rank=Math.min(first,second)+prior+Number(grounded)-Number(conflicts)-Math.log1p(failures);
       if(Number.isFinite(rank) && Math.abs(eq.beta[2])>1e-7)
-        paths.push({x,eq,estimate,outcome,first,second,rank});
+        paths.push({x,eq,estimate,outcome,first,second,rank,failures,grounded});
     }
     const error=mean(select.map(i=>loss(target[i],own.at(i))));
     if(error<1e-12) continue;
@@ -114,7 +113,7 @@ export function discoverPaths(lab,q,page,at,document) {
     const belief=createBeliefRecord({id,proposition:claim,affectedEntities:[{kind:'issuer',identifier:String(q.cik)}],
       direction:salesChange>=0?'increase':'decrease',magnitude:Math.abs(salesChange)/100,confidence:0,
       horizon:{amount:6,unit:'months'},falsifier,heldDate:new Date(at).toISOString(),supportingObservations:[page.id,document.id]});
-    return {id,key:key(x,m),driver:describe(x),passage:x.link,input:x.values[17],forecast,salesChange,claim,falsifier,belief,
+    return {id,key:key(x,m),priorFailures:p.failures,grounded:p.grounded,driver:describe(x),passage:x.link,input:x.values[17],forecast,salesChange,claim,falsifier,belief,
       equation:{beta:eq.beta,units:eq.units},selection:[p.first,p.second],
       audit:[skill(audit,target,i=>estimate[i],own.at),skill(audit,sales,i=>outcome[i],local.at)]};
   });
@@ -177,6 +176,7 @@ export function observePath(lab,t,page) {
     }
     lab.scored++;
   } else {t.stage='Missing or inconsistent filing';lab.missing++;}
+  evaluatePolicy(lab,t);
   lab.pending=lab.pending.filter(p=>p!==t);
   lab.closed=[...lab.closed,t].slice(-12);
 }
@@ -190,6 +190,7 @@ export async function followPaths(s,at,read,archive) {
     catch {lab.failures++;due.due=at+day;}
     if(page) observePath(lab,due,page);
   }
+  await reviewPaths(s,at,read,archive);
   if(lab.pending.length>=192) return;
   const q=s.pending.filter(p=>!p.pathStudy && p.document?.received<=at && p.at<at && p.market.close>at &&
     !lab.pending.some(r=>r.cik===p.cik)).sort((a,b)=>a.at-b.at)[0];
@@ -199,6 +200,7 @@ export async function followPaths(s,at,read,archive) {
   const trial=discoverPaths(lab,q,page,at,document);
   q.pathStudy={at,id:trial?.id,status:trial?'Registered':'Insufficient distinct evidence'};
   if(trial) {
+    enroll(lab,trial);
     lab.registered++;
     lab.pending.push(trial);
   }
@@ -213,6 +215,12 @@ function summary(t) {
 export function pathReport(lab) {
   if(!lab) return;
   const {tests,registered,scored,missing,failures}=lab;
-  return {tests,registered,scored,missing,failures,recent:lab.pending.slice(-4).map(summary),
+  const reviews=[...lab.closed,...lab.pending].filter(t=>t.review).sort((a,b)=>
+    (a.review.received.at(-1)?.at??a.review.at)-(b.review.received.at(-1)?.at??b.review.at))
+    .slice(-6).map(t=>({asset:t.asset,measure:t.measure.label,status:t.review.status,question:t.review.request?.question,requestedFiling:t.review.request?.filing,disagreement:t.review.disagreement,
+      checks:t.review.checks.map((c,i)=>({driver:t.branches[i].driver.label,verdict:c.verdict,reasons:c.reasons,
+        incremental:c.incremental,weakest:c.weakest,placebo:c.placebo})),
+      sources:t.review.received.map(r=>({filing:r.filing,source:r.source,hits:r.hits.map(h=>h?.passage.quote)}))}));
+  return {tests,registered,scored,missing,failures,policy:lab.policy,reviews,challenges:lab.challenges?.length??0,recent:lab.pending.slice(-4).map(summary),
     closed:lab.closed.slice(-3).map(summary)};
 }
