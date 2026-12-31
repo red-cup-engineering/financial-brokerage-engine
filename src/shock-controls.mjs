@@ -13,6 +13,22 @@ function moves(history) {
   });
 }
 
+// Build an exposure-matched basket without looking at the current shock.
+// Match the source's earlier changes on reporting dates, then use only the
+// current changes of its nearest peers. Sparse histories use the broad median.
+function match(source,x,basket,others,cutoff,common) {
+  const prior=source.filter(r=>r.end<x.end && r.available<=cutoff).slice(-6);
+  const peers=basket.flatMap(b=>{
+    const history=others.get(b.cik);
+    const pairs=prior.flatMap(r=>{
+      const p=history.findLast(o=>o.end<b.end && o.available<=cutoff && Math.abs(o.end-r.end)<=24*day);
+      return p?[{source:r.filing,control:p.filing,error:(p.delta-r.delta)**2}]:[];
+    });
+    return pairs.length>=4?[{cik:b.cik,pairs,distance:mean(pairs.map(p=>p.error)),delta:b.delta}]:[];
+  }).sort((a,b)=>a.distance-b.distance||a.cik-b.cik).slice(0,3);
+  return {peers,matched:peers.length===3?mean(peers.map(r=>r.delta)):common};
+}
+
 // No backfill from later issuers. Use the same calendar vintage for
 // the source and controls, allowing a few weeks of fiscal misalignment.
 function design(target,peer,controls,at) {
@@ -35,7 +51,10 @@ function design(target,peer,controls,at) {
     const [placebo,...basket]=aligned;
     const sorted=basket.map(b=>b.delta).sort((a,b)=>a-b);
     const common=(sorted[Math.floor(sorted.length/2)]+sorted[Math.floor((sorted.length-1)/2)])/2;
-    return [{cutoff,origin:r.id,source:x,placebo,basket,common,local:r.growth,
+    const {matched,peers}=match(source,x,basket,others,cutoff,common);
+    const prior=rows[i-1];
+    const trend=prior && prior.available<r.available && Math.abs((r.at-prior.at)/day-91)<=18?r.growth-prior.growth:0;
+    return [{cutoff,matched,peers,trend,origin:r.id,source:x,placebo,basket,common,local:r.growth,
       response:next?next.growth-r.growth:undefined,known:next?release(next):undefined}];
   });
 }
@@ -43,8 +62,9 @@ function design(target,peer,controls,at) {
 const inputs={
   local:r=>[r.local],
   common:r=>[r.local,r.common],
-  linked:r=>[r.local,r.common,r.source.delta-r.common],
-  placebo:r=>[r.local,r.common,r.placebo.delta-r.common]
+  matched:r=>[r.local,r.trend,r.common,r.matched-r.common],
+  linked:r=>[r.local,r.trend,r.common,r.matched-r.common,r.source.delta-r.matched],
+  placebo:r=>[r.local,r.trend,r.common,r.matched-r.common,r.placebo.delta-r.matched]
 };
 function forecast(rows,row) {
   const train=rows.filter(r=>r.known<row.cutoff);
@@ -71,10 +91,10 @@ export function transmission(target,peer,controls,at) {
   const losses={flat:mean(audit.map(r=>r.response**2))};
   const err=(r,k)=>(r.response-r.predictions[k])**2;
   for(const name of Object.keys(inputs)) losses[name]=mean(audit.map(r=>err(r,name)));
-  const best=Math.min(losses.flat,losses.local,losses.common,losses.placebo);
-  const stable=audit.every((_,i)=>{
+  const best=Math.min(losses.matched,losses.flat,losses.local,losses.common,losses.placebo);
+  const stable=future.peers.length===3 && audit.every(r=>r.peers.length===3) && audit.every((_,i)=>{
     const rest=audit.filter((_,j)=>j!==i);
-    return ['local','common','placebo'].every(k=>mean(rest.map(r=>err(r,k)-err(r,'linked')))>0);
+    return ['local','common','matched','placebo'].every(k=>mean(rest.map(r=>err(r,k)-err(r,'linked')))>0);
   });
   const verdict=losses.linked<best && stable?'Incremental signal awaiting future test':
     losses.common<Math.min(losses.linked,losses.local,losses.flat)?'Common shock fits better':'No reliable incremental signal';
@@ -99,7 +119,7 @@ export function recordMethods(net,trial,q,outcome) {
   for(const [name,y] of Object.entries(trial.forecasts)) {
     const error=loss(y);
     const gain=(reference-error)/(reference+error+1e-12);
-    const arm=net.methods[name]??={quarters:[],n:0};
+    const arm=net.methods[trial.test && !trial.test.losses.matched?'Earlier / '+name:name]??={quarters:[],n:0};
     let group=arm.quarters.find(g=>g.period===period);
     if(!group) {
       group={period,n:0,sum:0};

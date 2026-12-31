@@ -1,3 +1,4 @@
+import { evaluateMethods } from './method-book.mjs';
 import { factsUrl } from '@red-cup-engineering/issuer-research-media-service/economic-drivers';
 import { prefix,sessions,stockFrame,dailyVolume } from './equity-evidence.mjs';
 import { compareValue } from './path-value.mjs';
@@ -76,6 +77,7 @@ export function settlePolicies(lab,t,outcome) {
 const account=()=>({realized:0,high:0,drawdown:0,skipped:0});
 export async function observePolicies(s,at,read,archive,quote,open=true,daily) {
   const lab=s.transfers;
+  await evaluateMethods(s,at,read,quote,open);
   if(!lab?.open.length || !quote) return;
   const log=lab.policies??={original:account(),screened:account(),scored:0,incomplete:0,reserved:0};
   await context(s,at,read,daily,archive);
@@ -88,7 +90,7 @@ export async function observePolicies(s,at,read,archive,quote,open=true,daily) {
     const binary=q.market.strike!=null,yes=q.side==='yes';
     const shock=s.network?.trials.find(c=>c.id===q.id && c.peer===t.peer);
     const p=t.policy??={at,binary,yes,rule:q.market.rule,cost:q.cost,close:q.market.close,
-      shock:shock?.key,accept:(!!shock && shock.test.stable &&
+      shock:shock?.key,accept:(!!shock && shock.test.stable && shock.test.losses.linked<shock.test.losses.matched &&
         shock.test.losses.linked<Math.min(shock.test.losses.common,shock.test.losses.placebo,shock.test.losses.flat,shock.test.losses.local)) &&
         !t.test.reasons.length && t.witness.verdict==='Consistent direction' &&
         (yes?t.test.future.a.y>0:t.test.future.a.y<0),due:at,
@@ -118,6 +120,7 @@ export async function observePolicies(s,at,read,archive,quote,open=true,daily) {
         p.exit={...receipt,reference};
         close(log,p,receipt.bid,'20 calendar days');
       } else {
+        if(!binary) p.cost=Math.max(p.cost,Math.ceil(receipt.ask/400));
         const reserved=receipt.ask+p.cost*(binary?1:2);
         if(log.reserved+reserved>(binary?10:10000)*unit ||
           lab.open.some(r=>r.cik===t.cik && r.policy?.entry && !r.policy.done)) {

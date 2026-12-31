@@ -1,3 +1,4 @@
+import { closeMethods,returnReport } from './method-book.mjs';
 import { issuerNames,tradingLinks,primaryReport } from '@red-cup-engineering/issuer-research-media-service/primary-document';
 import { factsUrl,directoryOrigin,issuerEvidence,secOrigin } from '@red-cup-engineering/issuer-research-media-service/economic-drivers';
 import { reports } from '@red-cup-engineering/issuer-research-media-service/filing-history';
@@ -9,7 +10,56 @@ const day=86400000;
 const doc=(q,archive)=>({id:q.document.source,at:q.document.received,data:archive(q.document.source,'bytes')});
 const historyOf=(q,archive)=>q.history??reports({data:archive(q.source),at:q.at},q.cik).slice(-25);
 const sourceOf=q=>q.historySource??q.source;
-const peerKey=(q,cik)=>q.id+'/'+cik;
+// A supplier of our supplier and a customer of our customer are paths.
+// Shared buyers, shared suppliers, metal streams and loops are not.
+export function continuations(first,links) {
+  return links.filter(second=>['customer','supplier'].includes(first.role) &&
+    first.role===second.role && first.source!==second.source &&
+    ![first.owner,first.cik].includes(second.cik));
+}
+
+// Join two independently reported transactions on a legal issuer, even
+// when the middle firm's latest report omits one side of the relationship.
+export function joinDisclosures(links) {
+  const leads=[];
+  for(const a of links) for(const b of links) {
+    if(a===b || a.source===b.source || a.role==='delivery obligation' || b.role==='delivery obligation' ||
+      a.buyer!==b.seller || a.seller===b.buyer ||
+      !(Math.abs(Date.parse(a.filing.slice(0,10))-Date.parse(b.filing.slice(0,10)))<=190*day)) continue;
+    leads.push({from:a.seller,via:a.buyer,to:b.buyer,first:a.source,second:b.source});
+  }
+  return leads;
+}
+
+function extend(net,active,archive,names,at) {
+  net.joins=joinDisclosures(net.links);
+  for(const lead of net.joins) {
+    const first=net.links.find(l=>l.source===lead.first && l.owner===lead.from && l.cik===lead.via);
+    const next=net.links.find(l=>l.source===lead.second && l.seller===lead.via && l.buyer===lead.to);
+    if(!first || !next || net.paths.some(p=>p.id===first.id && p.via===lead.via && p.cik===lead.to)) continue;
+    const q=active.get(first.id),end=next.owner===lead.to?active.get(next.id):null;
+    const symbol=end?.market.ticker??next.symbol;
+    const graph=relationships(q,[[lead.from,lead.via,lead.first],[lead.via,lead.to,lead.second]]
+      .map(([a,b,id])=>['CIK/'+a,'reportsSupplyTo','CIK/'+b,id]));
+    net.paths.push({...next,id:q.id,asset:q.asset,owner:lead.via,cik:lead.to,symbol,via:lead.via,middle:first.symbol,
+      role:'customer',first:first.source,graph:graph.id,witness:undefined,traced:undefined,requested:at,due:at,attempts:0});
+  }
+  for(const first of net.links.filter(e=>e.witness && !e.traced).slice(0,3)) {
+    const w=first.witness;
+    const page={id:w.document,at:w.at,data:archive(w.document,'bytes')};
+    const links=tradingLinks(page,first.cik,names);
+    first.traced=at;
+    if(Math.abs(Date.parse(first.filing.slice(0,10))-Date.parse(w.filing.slice(0,10)))>190*day) continue;
+    for(const next of continuations(first,links).slice(0,4)) {
+      if(net.paths.some(p=>p.id===first.id && p.via===first.cik && p.cik===next.cik)) continue;
+      const [seller,buyer]=next.role==='supplier'?[next.cik,first.cik]:[first.cik,next.cik];
+      const edges=[[first.seller,first.buyer,first.source],[seller,buyer,next.source]];
+      const graph=relationships(active.get(first.id),edges.map(([a,b,id])=>['CIK/'+a,'reportsSupplyTo','CIK/'+b,id]));
+      net.paths.push({...next,id:first.id,asset:first.asset,owner:first.cik,via:first.cik,middle:first.symbol,
+        first:first.source,graph:graph.id,received:w.at,requested:at,due:at,attempts:0});
+    }
+  }
+}
 
 async function directory(s,net,at,read,archive) {
   if(net.directory?.expires>at) return archive(net.directory.id);
@@ -63,12 +113,12 @@ async function corroborate(edge,at,read,names) {
 }
 
 function study(net,q,peer,edge,controls,archive,at) {
-  if(net.trials.some(t=>t.id===q.id && (!edge||t.edge))) return;
+  if(net.trials.some(t=>t.id===q.id && (edge?.via?t.family==='Indirect':!edge||t.edge))) return;
   const history=historyOf(q,archive);
   if(history.at(-1)?.id!==q.filing || history.at(-1).growth!==q.baseline) return;
   const test=transmission({cik:q.cik,history},peer,controls,at);
   if(!test) return;
-  const family=edge?'Named':'Industry';
+  const family=edge?.via?'Indirect':edge?'Named':'Industry';
   const binary=q.market.strike!=null;
   // Apply the five earlier forecast errors to the new threshold.
   // Add one observation to each side. This is a proposal whose
@@ -83,7 +133,7 @@ function study(net,q,peer,edge,controls,archive,at) {
   }
   const evidence=controls.map(c=>[c.cik,c.source]);
   const trial={id:q.id,asset:q.asset,cik:q.cik,peer:peer.cik,symbol:peer.symbol,at,source:sourceOf(q),
-    peerSource:peer.source,evidence,edge:edge?.source,test,forecasts,family};
+    peerSource:peer.source,evidence,via:edge?.via,path:edge?.graph,edge:edge?.source,test,forecasts,family};
   trial.key=digest([q.id,at,peer.source,evidence,forecasts]);
   net.trials.push(trial);
   return trial;
@@ -114,8 +164,10 @@ export async function investigateNetwork(s,at,read,archive) {
   const active=new Map(pending.map(q=>[q.id,q]));
   net.annual=net.annual.filter(a=>active.has(a.id));
   net.links=net.links.filter(e=>active.has(e.id));
+  net.paths=(net.paths??[]).filter(p=>active.has(p.id));
+  extend(net,active,archive,names,at);
   net.links.sort((a,b)=>Number(b.role==='delivery obligation')-Number(a.role==='delivery obligation'));
-  const due=net.links.find(e=>!e.witness && e.requested<at && e.due<=at && e.attempts<3);
+  const due=[...net.paths,...net.links].find(e=>!e.witness && e.requested<at && e.due<=at && e.attempts<3);
   const annual=net.annual.find(a=>a.at<at && !a.source && a.due<=at && a.attempts<3);
   const work=due??annual;
   if(work) {
@@ -140,14 +192,33 @@ export async function investigateNetwork(s,at,read,archive) {
     if(!other) return [];
     return [{q,peer:{cik:other.cik,history:other.history,symbol:other.market.ticker,source:sourceOf(other)}}];
   }).sort((a,b)=>Number(Boolean(b.edge))-Number(Boolean(a.edge))||(a.q.networkAt??0)-(b.q.networkAt??0));
-  for(const {q,edge,peer} of cases.slice(0,3)) {
+  const path=net.paths.find(p=>p.witness && !p.tested && !net.trials.some(t=>t.id===p.id && t.family==='Indirect'));
+  if(path) {
+    path.tested=at;
+    cases.unshift({q:active.get(path.id),edge:path,peer:{...path.witness,symbol:path.symbol}});
+  }
+  // Refit old diagnostics as a new vintage. The original forecast remains
+  // sealed in the journal. Never give the replacement credit before today.
+  const legacy=net.trials.find(t=>!t.test.losses.matched && !t.refresh && active.has(t.id));
+  if(legacy) {
+    legacy.refresh=at;
+    const q=active.get(legacy.id);
+    const edge=net.links.find(e=>e.id===q.id && e.cik===legacy.peer && e.witness);
+    const other=pending.find(r=>r.cik===legacy.peer && r.history);
+    const peer=edge?{...edge.witness,symbol:edge.symbol}:other && {cik:other.cik,history:other.history,symbol:other.market.ticker,source:sourceOf(other)};
+    if(peer && (edge||!legacy.edge)) cases.unshift({q,peer,edge,legacy});
+  }
+  for(const {q,edge,peer,legacy} of cases.slice(0,3)) {
     const registered=Math.max(decision,peer.at??at);
     if(registered>=q.market.close) continue;
-    const controls=pending.filter(r=>r.history?.length>=16 && r.cik!==q.cik && r.cik!==peer.cik)
+    const controls=pending.filter(r=>r.history?.length>=16 && r.cik!==q.cik && r.cik!==peer.cik && r.cik!==edge?.via)
       .sort((a,b)=>Number(b.document.sic?.slice(0,2)===q.document.sic?.slice(0,2))-
         Number(a.document.sic?.slice(0,2)===q.document.sic?.slice(0,2))||a.cik-b.cik)
       .slice(0,16).map(r=>({cik:r.cik,history:r.history,source:sourceOf(r)}));
-    study(net,q,peer,edge,controls,archive,registered);
+    if(legacy) {
+      const refreshed=study({trials:[]},q,peer,edge,controls,archive,registered);
+      if(refreshed) legacy.refit=refreshed;
+    } else study(net,q,peer,edge,controls,archive,registered);
     q.networkAt=registered;
   }
 }
@@ -155,17 +226,22 @@ export async function investigateNetwork(s,at,read,archive) {
 export function resolveNetwork(net,q,outcome) {
   if(!net) return;
   for(const trial of net.trials.filter(t=>t.id===q.id)) {
+    closeMethods(net,trial.refit??trial,outcome);
     recordMethods(net,trial,q,outcome);
+    if(trial.refit) recordMethods(net,trial.refit,q,outcome);
     net.trials.splice(net.trials.indexOf(trial),1);
     net.recent=[...net.recent,trial].slice(-32);
   }
 }
 export function networkReport(net) {
   if(!net) return;
-  return {scanned:net.scanned.length,annual:net.annual.filter(a=>a.source).length,failures:net.failures,
+  return {returns:returnReport(net),scanned:net.scanned.length,annual:net.annual.filter(a=>a.source).length,failures:net.failures,
     scored:net.scored,missing:net.missing,methods:methodReport(net),registered:net.trials.length,
+    bridges:(net.paths??[]).slice(-10).map(p=>({asset:p.asset,via:p.middle,to:p.symbol,role:p.role,quote:p.quote,
+      status:p.witness?.status??(p.attempts>=3?'Endpoint unavailable':'Checking endpoint')})),
+    joined:net.joins?.length??0,traced:net.links.filter(e=>e.traced).length,
     links:net.links.slice(-10).map(e=>({asset:e.asset,symbol:e.symbol,role:e.role,quote:e.quote,
       status:e.witness?.status??(e.attempts>=3?'Counterparty unavailable':'Checking counterparty')})),
-    trials:net.trials.toSorted((a,b)=>Number(!!b.edge)-Number(!!a.edge)||b.at-a.at).slice(0,12)
+    trials:net.trials.map(t=>t.refit??t).toSorted((a,b)=>Number(!!b.edge)-Number(!!a.edge)||b.at-a.at).slice(0,12)
       .map(t=>({asset:t.asset,symbol:t.symbol,family:t.family,losses:t.test.losses,verdict:t.test.verdict}))};
 }

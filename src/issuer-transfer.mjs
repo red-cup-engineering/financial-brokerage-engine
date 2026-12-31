@@ -1,3 +1,4 @@
+import { priority as returnPriority } from './method-book.mjs';
 import { inferRegressionTree,predictRegressionTree } from '@red-cup-engineering/computer-inference-engine/regression-tree';
 import { statementPanel } from '@red-cup-engineering/issuer-research-media-service/filing-history';
 import { primaryReport,readNarrative,causalPassages,reportedEffect } from '@red-cup-engineering/issuer-research-media-service/primary-document';
@@ -84,7 +85,8 @@ function shortlist(s,lab,at) {
       const experience=s.network?.methods[family+' / linked']?.quarters??[];
       const weight=experience.reduce((sum,g)=>sum+g.sum/g.n,0)/(experience.length+8);
       // Keep exploring both methods. Only forward outcomes influence the queue.
-      value.methodWeight=1+weight;
+      value.returnWeight=returnPriority(s.network?.returns,family);
+      value.methodWeight=(1+weight)*value.returnWeight;
       value.score*=value.methodWeight*(lead?2:1);
       if(Number.isFinite(value.score)) rows.push({key,q,r,links,reason,lead,broad,value,from:r.market.ticker,to:q.market.ticker});
     }
