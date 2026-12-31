@@ -1,3 +1,5 @@
+import { investigateTransfers,finishTransfer,transferReport } from './issuer-transfer.mjs';
+export { observePolicies } from './issuer-transfer.mjs';
 import { valueReport } from './path-value.mjs';
 export { testValue } from './path-value.mjs';
 import { followPaths,pathReport } from './path-study.mjs';
@@ -53,6 +55,7 @@ export function observeLiquidity(s,changes) {
 // Later leads get their own clock. Never rewrite the evidence behind
 // an earlier decision or transfer subsequent results to its publishers.
 export async function followTopic(s,at,read,archive) {
+  if(archive) await investigateTransfers(s,at,read,archive);
   if(archive) await followPaths(s,at,read,archive);
   await resolveTopic(s,at,read);
   await investigateDisclosure(s,at,read);
@@ -202,13 +205,14 @@ export function settle(s,q,outcome) {
     netMicros:(invalid?0:Number(t.plan.yes===Boolean(yes))*unit)-t.execution.ask-q.cost};
   s.topics=s.topics.slice(-512);
   s.closed=[...s.closed,{id:q.id,asset:q.asset,external:resolveExposure(s.lab,q,outcome),outcome,results,topicResult,netMicros,execution:q.execution,exit:q.exit}].slice(-32);
+  finishTransfer(s,q,outcome);
   s.pending.splice(s.pending.indexOf(q),1);
 }
 
 export function inquiryReport(s) {
   if(!s) return;
   const {cycles,started,tests,failures,status,missed}=s;
-  return {cycles,started,tests,failures,status,missed,values:valueReport(s.values),paths:pathReport(s.paths),lab:disclosureReport(s.lab),experiments:s.pending.filter(q=>q.screen && q.external).slice(-12).map(q=>({
+  return {cycles,started,tests,failures,status,missed,transfers:transferReport(s.transfers),values:valueReport(s.values),paths:pathReport(s.paths),lab:disclosureReport(s.lab),experiments:s.pending.filter(q=>q.screen && q.external).slice(-12).map(q=>({
       asset:q.asset,at:q.external.at,status:!q.external.qualified?'Historical checks failed':q.external.execution?.status??(q.external.plan?'Awaiting later quote':q.quoteCheck?.status??'Awaiting market'),
       netMicros:q.external.exit?.netMicros,incomplete:q.external.exit?.incomplete})),authority:'simulation only',open:s.pending.length,
     providers:s.providers.length,selected:s.providers.filter(p=>p.pulls).sort((a,b)=>b.last-a.last).slice(0,6),

@@ -169,7 +169,7 @@ async function history(q,read) {
   q.historyAt=e.received;
 }
 
-function comparison(s,q) {
+export function comparisons(s,q) {
   const sic=q.document.sic;
   const peers=[];
   for(const r of s.pending) {
@@ -180,7 +180,11 @@ function comparison(s,q) {
     if(lead||match) peers.push({r,reason:lead?'Identified in '+lead.name+' passage':'Industry control '+sic,lead,
       broad:/\b(?:nec|not elsewhere classified|miscellaneous|other services)\b/iu.test(q.document.industry??'')||sic.endsWith('9')});
   }
-  return peers.sort((a,b)=>Number(!!b.lead)-Number(!!a.lead)||a.r.cik-b.r.cik)[0];
+  return peers.sort((a,b)=>Number(!!b.lead)-Number(!!a.lead)||a.r.cik-b.r.cik);
+}
+
+function comparison(s,q) {
+  return comparisons(s,q)[0];
 }
 
 async function investigate(s,q,at,read) {

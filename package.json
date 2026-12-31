@@ -10,6 +10,7 @@
     "./account-panel": "./src/account-panel.mjs",
     "./account-archive": "./src/account-archive.mjs",
     "./journal": "./src/journal.mjs",
+    "./equity-evidence": "./src/equity-evidence.mjs",
     "./tape": "./src/market-tape.mjs",
     "./strategy-search": "./src/strategy-search.mjs",
     "./ranking": "./src/ranking-study.mjs",

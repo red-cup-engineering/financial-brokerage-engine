@@ -5,7 +5,30 @@ import { setTimeout as wait } from 'node:timers/promises';
 const encode = value => Buffer.from(JSON.stringify(value));
 const check = (ok, error) => { if (!ok) throw new Error(error); };
 const MiB = 1048576;
-const format = 29;
+const format = 30;
+const modelEndpoint='http://127.0.0.1:18174/v1/chat/completions';
+
+// The only non-GET resource is a local, credential-free inference call.
+// Keep the exact request and response in the same order as source reads.
+async function completion(call,fetchImpl) {
+  const {schema,name}=call.responseConstraint;
+  const response=await fetchImpl(modelEndpoint,{
+    method:'POST',redirect:'error',signal:AbortSignal.timeout(45000),
+    headers:{'content-type':'application/json'},body:JSON.stringify({
+      model:call.model,messages:call.messages.map(({role,content})=>({role,content})),
+      temperature:call.generation.temperature,max_tokens:call.generation.maxOutputTokens,seed:1,
+      response_format:{type:'json_schema',json_schema:{name,schema,strict:true}}
+    })
+  });
+  const chunks=[];
+  let size=0;
+  for await(const part of response.body) {
+    size+=part.length;
+    check(size<=16384,'response-budget');
+    chunks.push(part);
+  }
+  return {status:response.status,body:Buffer.concat(chunks).toString()};
+}
 
 function load(tape,id) { return JSON.parse(readBlob(tape.root,id)); }
 function save(tape,bytes) { return saveBlob(tape.root,bytes); }
@@ -121,6 +144,15 @@ async function step(tape, adapter, job, ctx) {
       throw error;
     }
   }
+  read.infer=async call=>{
+    check(!pages.some(p=>p.format==='inference') && encode(call).length<12000,'model-budget');
+    const sent=clock(),request=save(tape,encode(call));
+    let data;
+    try {data=await completion(call,fetchImpl);} catch { data={status:0}; }
+    const at=clock(),id=save(tape,encode(data));
+    pages.push({url:modelEndpoint,format:'inference',sent,at,request,id});
+    return {at,id,data};
+  };
   try {
     const params = inputs(tape, prev, at, read);
     const feeds = ctx.access.feeds ?? {};
@@ -154,7 +186,10 @@ export async function verifyTape({ file, adapter }) {
     // Previous releases are immutable checkpoints. Their own binaries
     // reproduce those decisions. Verify every referenced object here too.
     if (r.version < format) {
-      for (const page of r.pages) if (page.id) readBlob(tape.root,page.id);
+      for (const page of r.pages) {
+        if (page.id) readBlob(tape.root,page.id);
+        if (page.request) readBlob(tape.root,page.request);
+      }
       for (const id of [r.catalog,r.state]) if (id) readBlob(tape.root,id);
       archived++;
       prev = { ...r,id:row.record };
@@ -171,6 +206,13 @@ export async function verifyTape({ file, adapter }) {
       if (p.failed) {if(p.id) readBlob(tape.root,p.id);throw Error('provider-failure');}
       try { return { data: format === 'bytes' ? readBlob(tape.root,p.id) : load(tape,p.id), at: p.at, id: p.id }; }
       catch (err) { bad = true; throw err; }
+    };
+    read.infer=async call=>{
+      const p=r.pages[i++];
+      check(p?.format==='inference' && p.url===modelEndpoint && p.sent>=last && p.at>=p.sent && p.at<=r.time &&
+        encode(call).equals(readBlob(tape.root,p.request)),'inference-mismatch');
+      last=p.at;
+      return {at:p.at,id:p.id,data:load(tape,p.id)};
     };
     const result = await adapter[r.job]({ ...inputs(tape, prev, r.at, read), feeds: r.feeds });
     const scan = r.job === 'discover', output = scan ? r.catalog : r.state;
