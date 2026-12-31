@@ -5,7 +5,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 const encode = value => Buffer.from(JSON.stringify(value));
 const check = (ok, error) => { if (!ok) throw new Error(error); };
 const MiB = 1048576;
-const format = 32;
+const format = 33;
 const modelEndpoint='http://127.0.0.1:18174/v1/chat/completions';
 
 // The only non-GET resource is a local, credential-free inference call.
@@ -46,19 +46,20 @@ function head(tape,venue,pointer=tape.current()) {
 }
 // A new study can learn from already-sealed captures. Anchor at the
 // parent record, never the current tape head, including during replay.
-function* earlierSamples(tape,prev,disclosures=false) {
+function* earlierSamples(tape,prev,scope=false) {
+  const disclosures=scope===true,extended=scope==='stock-sweep'||disclosures;
   const samples=[];
   let r=prev;
-  const limit=disclosures ? 512 : 140;
-  for (let i=0;i<limit && r.id && r.version>=(disclosures ? 7 : 3) && samples.length<(disclosures ? 512 : 120);i++) {
+  const limit=extended ? 512 : 140;
+  for (let i=0;i<limit && r.id && r.version>=(disclosures ? 7 : 3) && samples.length<(extended ? 512 : 120);i++) {
     if (r.job==='sample' && (!disclosures || r.pages.some(p=>p.format==='bytes' && !p.failed))) samples.push(r);
     if (!r.previous) break;
     const prior=load(tape,r.previous);
     check(prior.seq===r.seq-1 && prior.venue===r.venue,'invalid-study-parent');
     r={ ...prior,id:r.previous };
   }
-  for (const { id,pages,time,state } of samples.reverse()) yield {
-    id,time,pages,snapshot:()=>load(tape,state),decode:page=>page.format==='bytes' ? readBlob(tape.root,page.id) : load(tape,page.id)
+  for (const { id,pages,time,state,catalog } of samples.reverse()) yield {
+    id,time,pages,listing:()=>load(tape,catalog),snapshot:()=>load(tape,state),decode:page=>page.format==='bytes' ? readBlob(tape.root,page.id) : load(tape,page.id)
   };
 }
 function inputs(tape, prev, at, read) {
