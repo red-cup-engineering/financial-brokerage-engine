@@ -29,6 +29,24 @@ function peerImpulse(peer,r) {
   return p.growth-prev.growth;
 }
 
+// An industry code alone only nominates a control. Require reproducible
+// co-movement on the training prefix, or a named lead in the filing,
+// before testing an interaction. Never consult selection or audit dates.
+function linkage(peer,history,changes) {
+  if(peer.passage) return 'Named in filing';
+  if(peer.broad) return;
+  const n=history.length-2,split=n-Math.max(3,Math.floor(n/5));
+  const cut=Math.floor(split*2/3);
+  const signs=[];
+  for(let i=1;i<=cut;i++) {
+    const product=(history[i].growth-history[i-1].growth)*changes[i];
+    if(Number.isFinite(product) && product!==0) signs.push(Math.sign(product));
+  }
+  const aligned=signs.filter(v=>v>0).length;
+  if(signs.length>=8 && Math.max(aligned,signs.length-aligned)>=0.75*signs.length)
+    return aligned+' of '+signs.length+' training changes moved together';
+}
+
 function outcome(q,forecast,residuals) {
   if(q.market.strike==null) return q.baseline+forecast;
   const threshold=q.market.strike/q.base-1-q.baseline;
@@ -63,7 +81,10 @@ export function screen(s,q,driver,series,peer,at) {
     else result.peer.test=item;
   }
   const peerChanges=peer && history.map(r=>peerImpulse(peer,r));
-  if(peer) fit('peer/'+peer.cik,peerChanges);
+  if(peer) {
+    fit('peer/'+peer.cik,peerChanges);
+    result.peer.link=linkage(peer,history,peerChanges);
+  }
   for(const z of series) {
     const exposure=q.document.drivers.find(d=>d.name===z.term);
     const foreignOnly=/\b(?:Europe|Asia|China|Brazil|India|Canada|Mexico|Japan|foreign markets)\b/iu.test(exposure?.quote) &&
@@ -74,12 +95,13 @@ export function screen(s,q,driver,series,peer,at) {
       const key=[z.term,z.provider,z.dataset,z.series,lag].join('/');
       const changes=history.map(r=>impulse(z,r,lag));
       fit(key,changes,z,lag);
-      if(result.peer?.test) fit(key+'/interaction/'+peer.cik,changes.map((v,i)=>v*peerChanges[i]),z,lag,true);
+      if(result.peer?.test && result.peer.link && ranked.at(-1)?.item.key===key) fit(key+'/interaction/'+peer.cik,changes.map((v,i)=>v*peerChanges[i]),z,lag,true);
     }
   }
   const best=ranked.sort((a,b)=>b.item.rank-a.item.rank||a.item.key.localeCompare(b.item.key))[0];
   if(!best) return result;
   const {item,series:z,model,lineage,vintage,residuals,x}=best;
+  if(item.interaction) result.withoutPeer=ranked.find(r=>r.item.key===item.key.split('/interaction/')[0]).item;
   // Contrast the fitted path with the same local growth and the opposite
   // sequence of shocks. Recompute interactions, including acceleration.
   const u=best.input;
@@ -104,7 +126,8 @@ export function screen(s,q,driver,series,peer,at) {
   const measured=z.points.filter(p=>p.month===month||p.month===month-3);
   const dates=measured.map(p=>p.date);
   result.best={...item,delta,counter,dates,measured,model,lineage,vintage,sign,claims,opposite,
-    question:claims[Number(sign>0)].text+' or '+claims[Number(sign<0)].text.toLowerCase()+'?',
+    question:'Does '+z.label+' at a '+item.lag+'-month lag'+(item.interaction?' combined with '+peer.issuer+' sales growth':'')+
+      ' predict the next report better than '+(item.interaction?'the same measure alone':competing?.item.label??'unchanged sales growth')+'?',
     series:{...z,points:z.points.slice(-4)},features:digest([x,history.map(r=>r.id)])};
   return result;
 }

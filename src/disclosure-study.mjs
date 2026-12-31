@@ -3,6 +3,7 @@ import { directory,datasets,observations,officialSources,officialObservations } 
 import { relationships } from './mechanisms.mjs';
 import { digest } from './experiment.mjs';
 
+import { identifiesIssuer } from './publisher-research.mjs';
 import { screen } from './measurement-study.mjs';
 import { factsUrl,issuerEvidence } from '@red-cup-engineering/issuer-research-media-service/economic-drivers';
 
@@ -35,6 +36,7 @@ export function registerExposure(lab,q,driver,study,at) {
     ['Provider/'+series.provider,'measures','Series/'+series.provider+'/'+series.dataset+'/'+series.series,series.source],
     ['Series/'+series.provider+'/'+series.dataset+'/'+series.series,'tests','Channel/'+driver.channel,series.source],
     ['Model/'+best.vintage,'challenges','Model/'+q.rivals[0].id,series.source]);
+  if(study.withoutPeer) rivals.push(study.withoutPeer.prediction);
   if(study.competitor) {
     rivals.push(study.competitor.prediction);
     links.push(['Model/'+best.vintage,'challenges','Model/'+study.competitor.key,study.competitor.source]);
@@ -43,7 +45,8 @@ export function registerExposure(lab,q,driver,study,at) {
   const graph=relationships(q,links);
   if(primary) track.open=id;
   return {id,at,primary,series,driver,graph,delta,value,alternative,control:benchmark(q),rivals,question,
-    qualified:best.skill>0 && best.audit.reduction>0 && value!==alternative,
+    qualified:best.skill>0 && best.audit.reduction>0 && value!==alternative &&
+      (!study.withoutPeer || best.audit.reduction>study.withoutPeer.audit.reduction),
     falsifier:'Beat unchanged growth or the contract midpoint, both issuer models, the opposing prediction and any peer model.'};
 }
 
@@ -163,11 +166,11 @@ function comparison(s,q) {
   const peers=[];
   for(const r of s.pending) {
     if(r.cik===q.cik) continue;
-    const words=r.subject.toLowerCase().split(/[^a-z0-9]+/u).filter(Boolean);
     const lead=q.document.links.find(l=>['supplier','customer','competition'].includes(l.name) &&
-      words.join('').length>=6 && (' '+l.quote.toLowerCase().replace(/[^a-z0-9]+/gu,' ')+' ').includes(' '+words.join(' ')+' '));
+      identifiesIssuer(r,l.quote));
     const match=/^\d{4}$/u.test(sic) && sic!=='0000' && sic===(r.document?.sic??r.industryCode);
-    if(lead||match) peers.push({r,reason:lead?'Name in '+lead.name+' passage':'Same SEC industry '+sic,lead});
+    if(lead||match) peers.push({r,reason:lead?'Identified in '+lead.name+' passage':'Industry control '+sic,lead,
+      broad:/\b(?:nec|not elsewhere classified|miscellaneous|other services)\b/iu.test(q.document.industry??'')||sic.endsWith('9')});
   }
   return peers.sort((a,b)=>Number(!!b.lead)-Number(!!a.lead)||a.r.cik-b.r.cik)[0];
 }
@@ -185,11 +188,11 @@ async function investigate(s,q,at,read) {
   const match=comparison(s,q);
   let peer;
   if(match) {
-    const {r,reason,lead}=match;
+    const {r,reason,lead,broad}=match;
     try {
       await history(r,read);
       peer={cik:r.cik,issuer:r.issuer,reason,history:r.history,source:r.historySource??r.source,
-        at:r.historyAt??r.at,passage:lead?.quote};
+        at:r.historyAt??r.at,passage:lead?.quote,broad};
     } catch {lab.failures++;}
   }
   const priority=h=>(1+h.score+Number(h.passages.length>1)+4*Number(officialSources(h.name,at).length===0))/
@@ -240,6 +243,16 @@ export async function investigateDisclosure(s,at,read) {
     }
     Object.assign(lab,{version:3,learning:[],direct:{},screened:0,paired:0});
   }
+  if(lab.version<4) {
+    // Leave registered comparisons on their original clocks. Re-read
+    // uncommitted passages before admitting any new measurement.
+    for(const item of s.pending) if(!item.external && item.document) {
+      item.industryCode=item.document.sic;
+      delete item.document;
+      item.studyAfter=at;
+    }
+    lab.version=4;
+  }
   const q=s.pending.filter(q=>!q.external && q.at<at && at<q.market.close && (q.studyAfter??0)<=at)
     .sort((a,b)=>(a.studyAfter??0)-(b.studyAfter??0)||a.at-b.at)[0];
   if(!q) return;
@@ -257,7 +270,7 @@ export async function investigateDisclosure(s,at,read) {
   lab.recent=[...lab.recent,{at,asset:q.asset,id:q.id,status,source:d?.source,accession:d?.accession,
     characters:d?.characters,industry:d?.industry,links:d?.links.map(l=>l.name),
     drivers:d?.drivers.map(l=>l.name),checks:q.reads,
-    term:v?.term,competitor:v?.competitor,peer:v?.peer,quarters:v?.quarters,rejected:v?.rejected,tested:v?.tested.length,
+    term:v?.term,withoutPeer:v?.withoutPeer,competitor:v?.competitor,peer:v?.peer,quarters:v?.quarters,rejected:v?.rejected,tested:v?.tested.length,
     measure:v?.best && {key:v.best.key,unit:t?.series.unit,lag:v.best.lag,skill:v.best.skill,audit:v.best.audit,
       claims:v.best.claims,estimate:t?.value,opposite:t?.alternative,qualified:t?.qualified},
     quote:(t?.driver??d?.drivers.find(r=>r.name===v?.term)??d?.drivers[0]??d?.links[0])?.quote,
