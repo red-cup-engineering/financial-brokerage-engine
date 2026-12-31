@@ -1,6 +1,6 @@
 import { indexedStories,searchIndex } from '@red-cup-engineering/newswire-engine/sources/publisher-index';
 import { digest } from './experiment.mjs';
-import { providers } from './publisher-research.mjs';
+import { providers,identifiesIssuer } from './publisher-research.mjs';
 
 const day=86400000;
 const normalize=text=>text.toLowerCase().replace(/[^a-z0-9]+/gu,' ').trim();
@@ -13,7 +13,7 @@ export function registerTopic(s,q) {
   if(!item) return;
   const [higher,lower]=q.rivals.slice().sort((a,b)=>b.sales-a.sales);
   if(higher.sales===lower.sales) return;
-  q.topic={...item,id:digest([q.id,item.phrase]),after:q.at+day,until:q.at+8*day,checks:0,
+  q.topic={...item,id:digest([q.id,item.phrase,q.at]),registered:q.at,after:q.at+day,until:q.at+8*day,checks:0,
     hypothesis:'If new publishers keep covering “'+item.phrase+'”, does the higher sales estimate beat the lower one?',
     persistent:higher.id,transient:lower.id,challengers:[]};
 }
@@ -34,8 +34,8 @@ export async function followTopic(s,at,read) {
   try {
     const page=await read(url,'bytes');
     if(page.at>=Math.min(q.market.close,t.until)) {t.verdict='Incomplete';return;}
-    const rows=indexedStories(page).filter(r=>r.reported>q.at &&
-      normalize(r.title).includes(t.phrase) && normalize(q.subject).split(' ').some(w=>w.length>=3&&normalize(r.title).includes(w)));
+    const rows=indexedStories(page).filter(r=>r.reported>t.registered &&
+      normalize(r.title).includes(t.phrase) && identifiesIssuer(q,r.title));
     t.reads=[...(t.reads??[]),{source:page.id,at:page.at,url}];
     t.checks++;
     for(const row of rows) {

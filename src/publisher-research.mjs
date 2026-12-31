@@ -36,6 +36,23 @@ export function topics(stories,subject) {
     .slice(0,4).map(([phrase,hosts])=>({phrase,hosts:[...hosts]}));
 }
 
+// A common name can identify a city or another business. Require the
+// entire issuer name and a ticker or legal suffix in the headline itself.
+const normalized=value=>String(value).normalize('NFKC').toLowerCase().replace(/[^a-z0-9]+/gu,' ').trim();
+export function identifiesIssuer(q,title) {
+  const name=normalized(q.subject),line=' '+normalized(title)+' ';
+  if(!name || !line.includes(' '+name+' ')) return false;
+  const ticker=q.market.ticker;
+  if(ticker && /^[A-Z]{2,5}$/u.test(ticker) && normalized(ticker)!==name &&
+    title.split(/[^A-Za-z0-9]+/u).includes(ticker)) return true;
+  const legal=normalized(q.issuer?.split('/')[0]);
+  if(legal && legal!==name && line.includes(' '+legal+' ')) return true;
+  const suffix=legal.slice(name.length).trim().split(' ')[0];
+  const forms=[['inc','incorporated'],['corp','corporation'],['ltd','limited'],['plc'],['co','company']]
+    .find(group=>group.includes(suffix))??[];
+  return legal.startsWith(name+' ') && forms.some(word=>line.includes(' '+name+' '+word+' '));
+}
+
 export async function investigatePublishers(s,q,read) {
   const queries=[];
   async function search(site,terms=[]) {
@@ -45,17 +62,19 @@ export async function investigatePublishers(s,q,read) {
       const page=await read(url,'bytes');
       Object.assign(log,{source:page.id,at:page.at});
       q.at=Math.max(q.at,page.at);
-      const rows=indexedStories(page,site).filter(r=>words(q.subject).some(w=>w.length>=3&&words(r.title).includes(w)));
+      const items=indexedStories(page,site);
+      const rows=items.filter(r=>identifiesIssuer(q,r.title));
+      log.excluded=items.length-rows.length;
       log.count=rows.length;
       return rows;
     } catch {log.failed=true;return [];}
   }
-  const stories=await search();
+  const stories=await search(undefined,q.market.ticker?[q.market.ticker]:[]);
   const candidates=[...new Set([...(q.settlement??[]),...stories.map(r=>r.host)])];
   const score=p=>(p.hits+1)/(p.pulls+2)+p.skill/(p.outcomes+5)+(s.cycles-(p.last??0))*0.005;
   const ranked=candidates.map(host=>providers(s,host)).sort((a,b)=>
     Number(!b.pulls)-Number(!a.pulls)||score(b)-score(a));
-  q.topics=topics(stories,q.subject);
+  q.topics=topics(stories,[q.subject,q.market.ticker,q.issuer].join(' '));
   q.publishers=candidates.length;
   // Ask one of the newly identified publishers for an independent
   // observation and commission a search specific to each explanation.

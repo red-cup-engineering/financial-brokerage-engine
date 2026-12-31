@@ -1,5 +1,5 @@
 import { registerTopic } from './topic-study.mjs';
-export { followTopic } from './topic-study.mjs';
+import { followTopic as resolveTopic } from './topic-study.mjs';
 import { digest,unit } from './experiment.mjs';
 import { contest,relationships } from './mechanisms.mjs';
 import { investigatePublishers,providers } from './publisher-research.mjs';
@@ -9,8 +9,26 @@ export { indexOrigin,publisher } from '@red-cup-engineering/newswire-engine/sour
 const day=86400000;
 const iso=ms=>new Date(ms).toISOString();
 export function resumeInquiries(previous,at) {
-  const state=structuredClone(previous??{version:1,cycles:0,tests:0,started:0,methods:[],providers:[],pending:[],
+  const state=structuredClone(previous??{version:2,cycles:0,tests:0,started:0,methods:[],providers:[],pending:[],
     closed:[],delays:[],missed:0,failures:0,topics:[],seen:[]});
+  if(state.version===1) {
+    // Keep the frozen numerical forecasts. Archive the earlier unqualified
+    // source associations in the immutable journal, without learning them.
+    state.version=2;
+    state.providers=[];
+    state.topics=[];
+    for(const q of state.pending) {
+      q.retiredGraph=q.graph.id;
+      q.market.ticker=q.asset.match(/^KX([A-Z]{1,5})REV-/u)?.[1]??q.asset;
+      q.revisit=0;
+      q.publishers=0;
+      q.topics=[];
+      q.queries=[];
+      delete q.topic;
+      for(const h of q.rivals) {h.leads=[];h.confirmation=0;}
+      q.graph=relationships(q);
+    }
+  }
   if(at && state.liquidity) state.liquidity=state.liquidity.filter(d=>at-d.at<7*day);
   state.cycles++;
   return state;
@@ -25,6 +43,23 @@ export function observeLiquidity(s,changes) {
     rows.set(key,d);
   }
   s.liquidity=[...rows.values()].slice(-1024);
+}
+
+// Later leads get their own clock. Never rewrite the evidence behind
+// an earlier decision or transfer subsequent results to its publishers.
+export async function followTopic(s,at,read) {
+  await resolveTopic(s,at,read);
+  const q=s.pending.filter(p=>p.revisit<=at && at<p.market.close && !p.topic)
+    .sort((a,b)=>a.revisit-b.revisit)[0];
+  if(!q) return;
+  const observation={...q,at,rivals:q.rivals.map(h=>({...h,leads:[]}))};
+  await investigatePublishers(s,observation,read);
+  q.revisit=at+7*day;
+  const {topics,publishers,queries}=observation;
+  q.followUp={at:observation.at,topics,publishers,queries,graph:relationships(observation),
+    leads:observation.rivals.map(h=>h.leads)};
+  registerTopic(s,observation);
+  if(observation.topic) q.topic=observation.topic;
 }
 
 export function friction(s,session,offer=unit) {
@@ -72,7 +107,7 @@ export async function propose(s,e,market,read) {
   const selection=contest(s,e);
   if(!selection) return;
   const {latest,source,period,base,baseId,cik}=e;
-  const q={...selection,asset:market.asset,subject:market.subject,market,base,baseId,baseline:latest.growth,
+  const q={...selection,issuer:e.issuer,asset:market.asset,subject:market.subject,market,base,baseId,baseline:latest.growth,
     source,cik,period,filing:latest.id,end:latest.at,at:Math.max(e.received,market.at),
     directory:market.directory,settlement:market.settlement};
   await investigatePublishers(s,q,read);
@@ -116,6 +151,7 @@ export async function propose(s,e,market,read) {
     (binary || market.session==='regular');
   q.question='Which better predicts the next filing, '+winner.name+' or '+other.name+'?';
   registerTopic(s,q);
+  q.revisit=q.at+7*day;
   q.next=q.at+7*day;
   s.started++;
   s.seen=[...s.seen,market.key].slice(-2048);
