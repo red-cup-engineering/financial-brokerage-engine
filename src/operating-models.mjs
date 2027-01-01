@@ -1,6 +1,7 @@
 import {operatingHistory,conceptURL,confirmConcept} from '@red-cup-engineering/issuer-research-media-service/filing-history';
 import {inferRegressionTree,predictRegressionTree} from '@red-cup-engineering/computer-inference-engine/regression-tree';
 import {unit} from './experiment.mjs';
+import {nextHold,mark} from './issuer-learning.mjs';
 
 const mean=xs=>xs.reduce((a,b)=>a+b,0)/xs.length;
 const quantile=(xs,p)=>xs.toSorted((a,b)=>a-b)[Math.floor((xs.length-1)*p)];
@@ -133,10 +134,11 @@ export function expectations(q,m,cohort,mid=q.mid) {
   // Normalize each P/S to the subject's operating margin before inversion.
   const multiples=matched.map(x=>x.mid*x.model.shares/x.model.ttm*m.margin/x.model.margin);
   const multiple=median(multiples);
+  const salesMultiple=median(matched.map(x=>x.mid*x.model.shares/x.model.ttm));
   const implied=mid*m.shares/(multiple*m.ttm)-1;
   const fair=(p,g)=>quantile(multiples,p)*m.ttm*Math.max(0,1+g)/m.shares;
   return {...comparison,matched:matched.map(x=>x.id),asOf:q.asOf,marks:matched.map(x=>[x.id,x.mid,x.priceSource]),
-    multiple,implied,mid,value:fair(.5,m.growth),
+    salesMultiple,multiple,implied,mid,value:fair(.5,m.growth),
     low:fair(.25,m.growth+Math.min(0,...m.errors)),high:fair(.75,m.growth+Math.max(0,...m.errors))};
 }
 
@@ -165,10 +167,18 @@ export function decision(q,model,cohort,book) {
 export function execution(trial,book,at) {
   const {rule,side,limit,buy,binary}=trial;
   const exit=!!trial.entry;
-  const due=exit?trial.entry.at+3600000:trial.at+1000;
+  const minutes=nextHold(trial);
+  const due=exit?trial.entry.at+minutes*60000:trial.at+1000;
   if(trial.done || at<due) return trial;
   const deadline=due+(exit?120000:15000);
-  if(at>deadline) return {...trial,done:true,status:exit?'Missing exit':'Missed entry'};
+  if(at>deadline) {
+    if(trial.version===2) {
+      const marks=exit?[...trial.marks,mark(trial,null,minutes,at)]:
+        [5,20,60].map(minutes=>mark(trial,null,minutes,at));
+      return {...trial,marks,done:!exit || minutes===60,status:exit?'Missing exit':'Missed entry'};
+    }
+    return {...trial,done:true,status:exit?'Missing exit':'Missed entry'};
+  }
   if(!book || book.rule!==rule || !(book.sent>=due && book.at>=book.sent && book.at<=at &&
       at-book.sent<=4500 && book.time>=book.sent && book.time<=book.at)) return trial;
   const control=binary?'yes':'buy';
@@ -178,6 +188,11 @@ export function execution(trial,book,at) {
     const accepted=buy && leg.worst<=limit && leg.entryFee<=trial.entryFee;
     return {...trial,entry:{at:book.at,accepted,book,amount:accepted?leg.worst+leg.entryFee:0,
       control:base.worst+base.entryFee},status:accepted?'Simulated entry':buy?'Price moved':'Cash control'};
+  }
+  if(trial.version===2) {
+    const marks=[...trial.marks,mark(trial,book,minutes,at)];
+    trial={...trial,marks};
+    if(minutes!==60) return trial;
   }
   const net=trial.entry.accepted?leg.bid-leg.exitFee-trial.entry.amount:0;
   return {...trial,done:true,status:'Measured',exit:book,net,control:base.bid-base.exitFee-trial.entry.control};
@@ -202,6 +217,6 @@ export function resolveForecast(item,outcome) {
     net:entry.accepted?unit*(trial.side==='yes'?actual:1-actual)-entry.amount:0,
     control:unit*actual-entry.control}:undefined;
   const impliedLoss=!binary && view?loss(view.implied):undefined;
-  return {actual,source:outcome.source,modelLoss,controlLoss,peerLoss,impliedLoss,settle,
+  return {actual,received:outcome.at,source:outcome.source,modelLoss,controlLoss,peerLoss,impliedLoss,settle,
     failed:modelLoss>=Math.min(controlLoss,peerLoss??Infinity,impliedLoss??Infinity) || trial?.net<0 || settle?.net<0};
 }

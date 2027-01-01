@@ -274,3 +274,4 @@ export function translation(exposure,row) {
 }
 
 export {acquisition,forecast,expectations,decision,execution,resolveForecast} from './operating-models.mjs';
+export {learnProbabilities,calibration,rivalViews,comparison,nextHold,rankHolds,recordRound} from './issuer-learning.mjs';

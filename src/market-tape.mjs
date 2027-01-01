@@ -30,6 +30,22 @@ async function completion(call,fetchImpl) {
   return {status:response.status,body:Buffer.concat(chunks).toString()};
 }
 
+// Store only what the event role reads. Keeping this beside the snapshot
+// avoids decoding the complete market history in the long-running process.
+export function eventInputs(state) {
+  const {daily,investigations:s}=state;
+  const marks=p=>p?.study?.previous?{received:p.received,date:p.date,study:{previous:p.study.previous}}:undefined;
+  const pending=s?.pending?.map(q=>{
+    const {id,cik,asset,filing,end,at,base,baseId,source,period,baseline,industryCode,document:d,market}=q;
+    return {id,cik,asset,filing,end,at,base,baseId,source,period,baseline,industryCode,market,
+      document:d && {source:d.source,received:d.received,sic:d.sic,drivers:d.drivers}};
+  });
+  return {version:1,daily:daily && {...marks(daily),sectors:daily.sectors,issuers:marks(daily.issuers)},
+    investigations:s && {pending,closed:s.closed?.map(({id,outcome})=>({id,outcome})),liquidity:s.liquidity,
+      network:{directory:s.network?.directory,links:s.network?.links?.map(({source,quote,traced,owner,cik})=>
+        ({source,quote,traced,owner,cik}))}}};
+}
+
 function load(tape,id) { return JSON.parse(readBlob(tape.root,id)); }
 function save(tape,bytes) { return saveBlob(tape.root,bytes); }
 function parse(tape,row,venue) {
@@ -42,7 +58,7 @@ function head(tape,venue,pointer=tape.current()) {
   if (!row) return { seq:0,id:null,time:0 };
   const record=parse(tape,row,venue);
   check(record.version>=10, 'unsupported-market-checkpoint');
-  return { ...record, id:row.record };
+  return { ...record, id:row.record,projection:row.projection };
 }
 // A new study can learn from already-sealed captures. Anchor at the
 // parent record, never the current tape head, including during replay.
@@ -169,7 +185,8 @@ async function step(tape, adapter, job, ctx) {
       at, time, feeds, pages, discovery: job === 'discover' ? time : prev.discovery,
       sample: job === 'sample' ? time : prev.sample, catalog: job === 'discover' ? id : prev.catalog,
       state: job === 'sample' ? id : prev.state });
-    tape.append(pointer,{ record:save(tape,record) });
+    const projection=adapter.events && job==='sample'?save(tape,encode(eventInputs(result))):prev.projection;
+    tape.append(pointer,{ record:save(tape,record),...(projection && {projection}) });
   } catch (error) {
     const reason = /^[a-z0-9-]{1,75}$/u.test(error.message) ? error.message : 'acquisition-error';
     const failures = journal(tape.root,'market-failure');
@@ -221,10 +238,12 @@ export async function verifyTape({ file, adapter }) {
     };
     const result = await adapter[r.job]({ ...inputs(tape, prev, r.at, read), feeds: r.feeds });
     const scan = r.job === 'discover', output = scan ? r.catalog : r.state;
+    if(row.projection) check(scan?row.projection===prev.projection:
+      encode(eventInputs(result)).equals(readBlob(tape.root,row.projection)),'event-input-mismatch');
     check(!bad && i === r.pages.length && encode(result).equals(readBlob(tape.root,output)) &&
       (scan ? r.state === prev.state && r.discovery === r.time && r.sample === prev.sample :
         r.catalog === prev.catalog && r.sample === r.time && r.discovery === prev.discovery), 'replay-disagrees');
-    prev = { ...r, id: row.record };
+    prev = { ...r, id: row.record,projection:row.projection };
     count += i;
   }
   return { seq: prev.seq, archived, pages: count, id: prev.id };
