@@ -272,3 +272,5 @@ export function translation(exposure,row) {
   }
   return values;
 }
+
+export {acquisition,forecast,expectations,decision,execution,resolveForecast} from './operating-models.mjs';
