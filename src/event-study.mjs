@@ -104,7 +104,9 @@ export function plan(signal,target,prior,history) {
     (target.close && received+exits.at(-1)+7500>=target.close))) return;
   const link=target.link;
   const sample=link?history.filter(r=>r.link?.key===link.key):history;
-  const rule=exits?chooseExit(sample,feed,exits):discover(history,feed);
+  const fitted=exits?chooseExit(sample,feed,exits):discover(history,feed);
+  // A negative training score is evidence to collect controls only.
+  const rule=link?.protocol===4 && !(fitted?.score>0)?null:fitted;
   const side=rule && match(rule,signal)?rule.side:null;
   const limits=Object.fromEntries(Object.entries(prior.sides).map(([name,b])=>
     [name,b.ask+target.tolerance]));

@@ -1,6 +1,7 @@
 import {digest} from './experiment.mjs';
 import {summarize} from './event-study.mjs';
 import {pairedEvidence} from './validation.mjs';
+export {fxOrigin,currencyCatalog,currencyExposures,currencyPanel,aviation,stations,operatingText,premises,readings,registryURL,observationsURL} from '@red-cup-engineering/economic-engine/statistical-catalog';
 export {readRelease,releases,releaseOrigins} from '@red-cup-engineering/economic-engine/statistical-catalog';
 
 const day=86400000;
@@ -13,7 +14,7 @@ export function revision(previous,source,row,recent=[],season=[]) {
   if(previous && (row.event<previous.event || row.observed<previous.observed ||
      previous.fingerprint===fingerprint)) return previous;
   const revised=previous?.key===row.key;
-  const late=!source.grid && (!previous || row.observed-previous.observed>day);
+  const late=!source.grid && (!previous || row.observed-previous.observed>(source.currency?5:1)*day);
   const expiry=(source.grid?row.event:row.observed)+source.ttl;
   const accession=digest([row.asset,row.key,fingerprint]);
   const values={...row.values};
@@ -64,7 +65,7 @@ export function expect(source,row,recent,season=[]) {
 }
 
 export const exitsFor=asset=>['BTC','ETH'].includes(asset)?[32000,60000,120000]:
-  ['NewYork','Texas'].includes(asset)?[32000,90000,210000]:[32000,300000,1800000];
+  ['NewYork','Texas','Weather'].includes(asset)?[32000,90000,210000]:[32000,300000,1800000];
 
 // Only predictions made before entry are evidence for a source. Time
 // blocks group repeated events. They cannot certify a searched strategy.
@@ -72,15 +73,22 @@ export const exitsFor=asset=>['BTC','ETH'].includes(asset)?[32000,60000,120000]:
 // One busy afternoon must never count as independent days of replication.
 export function accumulate(days,row) {
   if(!row.side || !row.horizons) return days;
-  const key=JSON.stringify([row.feed,row.hold]);
-  const date=Math.floor(row.received/day);
-  const list=days[key]??[];
-  const same=list.at(-1)?.date===date;
-  const last=same?list.at(-1):{date,n:0,net:0,stress:0,lead:0,unpriced:0};
-  const r=row.sides[row.side];
-  const next={date,n:last.n+1,net:last.net+r.net,stress:last.stress+r.stress,
-    lead:last.lead+r.net-r.wait,unpriced:last.unpriced+Number(r.filled && !!r.reason)};
-  return {...days,[key]:[...(same?list.slice(0,-1):list),next].slice(-64)};
+  const date=Math.floor(row.received/day),r=row.sides[row.side];
+  const next={...days};
+  const add=key=>{
+    const list=days[key]??[];
+    const last=list.find(d=>d.date===date)??{date,n:0,net:0,stress:0,lead:0,unpriced:0};
+    const updated={date,n:last.n+1,net:last.net+r.net,stress:last.stress+r.stress,
+      lead:last.lead+r.net-r.wait,unpriced:last.unpriced+Number(r.filled && !!r.reason)};
+    if(row.link?.protocol===4) updated.failed=(last.failed??0)+Number(!r.filled || !!r.reason);
+    next[key]=[...list.filter(d=>d.date!==date),updated].sort((a,b)=>a.date-b.date).slice(-64);
+  };
+  add(JSON.stringify([row.feed,row.hold]));
+  if(row.link?.protocol===4) {
+    add('policy');
+    add(JSON.stringify(['exposure',row.feed,row.link.key]));
+  }
+  return next;
 }
 
 function evidence(dates) {
