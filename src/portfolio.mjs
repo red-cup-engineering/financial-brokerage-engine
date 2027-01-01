@@ -194,3 +194,4 @@ export function portfolioReport(state) {
     quarantine:state.quarantine, forecasts:state.forecasts ?? [], research: searchReport(search),
     orders: pending?.rows.filter(r => r.selected).map(r => r.symbol) ?? [] };
 }
+export {marketFrame,seek,searchResults} from './alpha-search.mjs';

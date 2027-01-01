@@ -5,7 +5,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 const encode = value => Buffer.from(JSON.stringify(value));
 const check = (ok, error) => { if (!ok) throw new Error(error); };
 const MiB = 1048576;
-const format = 35;
+const format = 36;
 const modelEndpoint='http://127.0.0.1:18174/v1/chat/completions';
 
 // The only non-GET resource is a local, credential-free inference call.
@@ -145,6 +145,7 @@ async function step(tape, adapter, job, ctx) {
       throw error;
     }
   }
+  read.remaining=()=>320-pages.length;
   read.infer=async call=>{
     check(!pages.some(p=>p.format==='inference') && encode(call).length<12000,'model-budget');
     const sent=clock(),request=save(tape,encode(call));
@@ -208,6 +209,7 @@ export async function verifyTape({ file, adapter }) {
       try { return { data: format === 'bytes' ? readBlob(tape.root,p.id) : load(tape,p.id), at: p.at, id: p.id }; }
       catch (err) { bad = true; throw err; }
     };
+    read.remaining=()=>320-i;
     read.infer=async call=>{
       const p=r.pages[i++];
       check(p?.format==='inference' && p.url===modelEndpoint && p.sent>=last && p.at>=p.sent && p.at<=r.time &&
