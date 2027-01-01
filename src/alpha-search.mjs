@@ -6,7 +6,7 @@ import { seededStream } from '@red-cup-engineering/signcraft/randomization/strea
 import { pairedEvidence } from './validation.mjs';
 import { digest,unit } from './experiment.mjs';
 
-const minute=60000,lookback=8,limit=84;
+const minute=60000,lookback=8,limit=252;
 const ni=value=>makeNiUri(Buffer.from(JSON.stringify(value)));
 const mean=xs=>xs.reduce((s,x)=>s+x,0)/xs.length;
 const mid=q=>(q.ask+q.bid)/2;
@@ -37,7 +37,7 @@ function features(frames,i,stream) {
   if(!start || now.at-start.at>lookback*10*minute || (stream==='stocks' && date(now.at)!==date(start.at))) return [];
   const series=[];
   for(const q of now.rows) {
-    if(q.close && q.close<=now.at+70*minute) continue;
+    if(q.close && q.close<=now.at+10*minute) continue;
     const path=frames.slice(i-lookback,i+1).map(f=>f.lookup.get(q.rule));
     if(path.some((v,j)=>!v || v.symbol!==q.symbol || (j && (v.time<=path[j-1].time || v.time-path[j-1].time>12*minute)))) continue;
     const prices=path.map(mid);
@@ -64,7 +64,7 @@ function features(frames,i,stream) {
       mean(moves.map(Math.abs)),q.pressure,q.pressure-prev.pressure,
       (q.ask-q.bid)/mid(q)-(prev.ask-prev.bid)/mid(prev),Math.log(q.depth/prev.depth)];
     const capital=stream==='contracts'?unit:mid(q);
-    panel.push({q,peer:peer.q.symbol,raw,x:[],friction:(q.ask-q.bid+2*q.fee)/capital});
+    panel.push({q,peer:peer.q.symbol,raw,x:[],remaining:q.close?(q.close-now.at)/(5*minute):Infinity,range:(hi-lo)/(q.ask-q.bid+2*q.fee || 1),friction:(q.ask-q.bid+2*q.fee)/capital});
   }
   // Cross-sectional ranks handle incompatible units and tied prices.
   for(let j=0;j<names.length;j++) {
@@ -92,9 +92,11 @@ function expression(rule,labels) {
   return y;
 }
 function pick(rule,panel,binary) {
+  const control=panel.find(row=>row.remaining>=rule.hold+1);
+  if(!control) return;
   let best,top=rule.threshold,tied=false;
   for(const row of panel) {
-    if(row.friction>rule.maxCost) continue;
+    if(row.remaining<rule.hold+1 || row.friction>rule.maxCost || row.range<(rule.range??0)) continue;
     const signal=score(rule,row.x),strength=binary?Math.abs(signal):signal;
     // An algebraic zero or unresolved rank tie is an abstention.
     if(Math.abs(strength-top)<1e-9) {tied=true;continue;}
@@ -102,7 +104,7 @@ function pick(rule,panel,binary) {
   }
   if(!best || tied) return;
   const leg=r=>({rule:r.q.rule,symbol:r.q.symbol,side:best.side});
-  return {trade:leg(best),control:leg(panel[0]),peer:best.peer};
+  return {trade:leg(best),control:leg(control),peer:best.peer};
 }
 
 function match(leg,frame,after) {
@@ -149,6 +151,43 @@ function replay(rule,frames,panels,from,through,binary) {
     objective:floor,actions:digest([rule.hold,actions])};
 }
 
+// Learn when a round trip was economically possible before searching
+// for direction. Count missed endpoints as failures. All measurements
+// end inside the training prefix. The hindsight side never enters a signal.
+function opportunityDesigns(frames,panels,cut,binary,cap) {
+  const results=[];
+  for(const hold of (binary?[1,2,4]:[1,2,4,8,12,24,48])) {
+    if(3*(hold+1)>cut-lookback) continue;
+    const strata=[0,1,2,4].map(range=>({range,hold,trials:0,possible:0,missing:0,blocks:new Set()}));
+    for(let i=lookback;i+hold+1<cut;i++) {
+      const f=frames[i],entry=frames[i+1],exit=frames[i+hold+1];
+      const continuous=frames.slice(i+1,i+hold+2).every((row,j)=>row.at-frames[i+j].at<=12*minute);
+      for(const {q,range,friction,remaining} of panels[i]) {
+        if(remaining<hold+1 || friction>cap) continue;
+        const a=match(q,entry,f.at),b=match(q,exit,frames[i+hold].at);
+        const valid=continuous && a && b;
+        const possible=valid && (b.bid-a.ask>a.fee+b.fee || (binary && a.bid-b.ask>a.fee+b.fee));
+        for(const cell of strata) {
+          if(range<cell.range) break;
+          cell.trials++;
+          if(!valid) cell.missing++;
+          if(possible) {
+            cell.possible++;
+            cell.blocks.add(Math.floor((i-lookback)/(hold+1)));
+          }
+        }
+      }
+    }
+    for(const cell of strata) {
+      if(cell.trials<12 || cell.blocks.size<2) continue;
+      // Penalize small samples and data loss. This is a search priority,
+      // never a confidence level or an expected investment return.
+      results.push({...cell,blocks:cell.blocks.size,merit:cell.possible/(cell.trials+24)});
+    }
+  }
+  return results.sort((a,b)=>b.merit-a.merit || b.trials-a.trials);
+}
+
 // Only the early prefix is visible to the search. The final third is
 // evaluated once after selecting a formula, with no position crossing it.
 async function breed(s,frames,panels,at) {
@@ -158,7 +197,14 @@ async function breed(s,frames,panels,at) {
   const context=ni(prefix),random=seededStream('search-v1',context,s.round);
   const choose=xs=>xs[random.int(0,xs.length-1)];
   const costs=binary?[.08,.10,.14]:s.stream==='stocks'?[.006,.008,.012]:[.007,.012,.02];
-  const horizons=binary?[1,2,4]:[1,2,4,8,12];
+  const designs=opportunityDesigns(frames,panels,cut,binary,costs.at(-1));
+  const basis={at,context,through:frames[cut-1].at,screenStart:frames[cut].at,screenEnd:frames.at(-1).at};
+  if(!designs.length) {
+    s.search={...basis,history:[],examined:0,distinct:0,designs:[]};
+    return;
+  }
+  const programs=designs.slice(0,4);
+  const design=()=>{const {hold,range}=choose(programs);return {hold,range};};
   const thresholds=[.05,.5,.9,1.25];
   const feature=()=>random.int(0,width-1);
   const term=()=>[choose(['+','-','*']),feature()];
@@ -176,12 +222,12 @@ async function breed(s,frames,panels,at) {
         const parents=leaders.length?leaders.slice(0,4):failed?.rule?[failed]:[];
         const parent=parents.length && i%4!==3?choose(parents):null;
         const rule=parent?structuredClone(parent.rule):{first:feature(),sign:binary?1:choose([1,-1]),
-          terms:[term()],threshold:choose(thresholds),hold:choose(horizons),maxCost:choose(costs)};
+          terms:[term()],threshold:choose(thresholds),...design(),maxCost:choose(costs)};
         if(parent) {
           // Change the experiment itself after a failure. Recombine
           // partial formulas, replace an input or change exit timing.
           const mutation=i%6;
-          if(!mutation) rule.hold=choose(horizons);
+          if(!mutation) Object.assign(rule,design());
           else if(mutation===5) rule.threshold=choose(thresholds);
           else if(mutation===1) rule.maxCost=choose(costs);
           else if(mutation===2) rule.first=feature();
@@ -190,13 +236,14 @@ async function breed(s,frames,panels,at) {
             rule.terms.push([choose(['+','-','*']),other.rule.first]);
           } else rule.terms[random.int(0,rule.terms.length-1)]=term();
         }
+        if(!programs.some(d=>d.hold===rule.hold && d.range===rule.range)) Object.assign(rule,design());
         if(!generation && failed?.reason==='Costs') rule.maxCost=costs[0];
         if(!generation && failed?.reason==='Lost to control' && parent) rule.first=feature();
         const id=digest([s.stream,rule]);
         if(seen.has(id)) continue;
         seen.add(id);
         const source='export function decide(input){return {score:'+expression(rule,labels)+
-          ',threshold:'+rule.threshold+',hold:'+rule.hold+',maxCost:'+rule.maxCost+'}}';
+          ',range:'+rule.range+',threshold:'+rule.threshold+',hold:'+rule.hold+',maxCost:'+rule.maxCost+'}}';
         pool.set(source,{rule,id,parent:parent?.id??null});
         candidates.push({index:candidates.length,provider:'urn:local:market-formulas',candidate:{strategySource:source}});
       }
@@ -231,7 +278,7 @@ async function breed(s,frames,panels,at) {
     evidenceFacts:[{context}],allowedFeatureDependencies:names.slice(0,width),
     failureHistory:s.retired.slice(-4).map(r=>r.reason)});
   if(result.promotion || result.generations.length!==3) throw Error('invalid-symbolic-search');
-  s.search={at,context,history,through:frames[cut-1].at,screenStart:frames[cut].at,screenEnd:frames.at(-1).at,
+  s.search={...basis,history,designs:programs,
     examined:pool.size,distinct:leaders.length};
   s.round++;
   if(!leaders.length) return;
@@ -284,6 +331,7 @@ export async function seek(prior,stream,frame,archive) {
       } else {s.missed++;retire(s,frame.at,done);}
     }
   }
+  if(s.active && !s.pending && s.active.rule.range===undefined) retire(s,frame.at,'Opportunity study');
   if(!s.active && (!s.retry || frame.at>=s.retry)) {
     const captured=archive?archive():s.tail;
     const frames=captured.filter(f=>f.at<frame.at).slice(-limit).map(indexed);
@@ -312,6 +360,7 @@ export function searchResults(s) {
   const a=s.active,p=s.pending;
   return {stream:s.stream,round:s.round,examined:s.search?.examined,distinct:s.search?.distinct,
     missed:s.missed,retired:s.retired.length,reason:s.retired.at(-1)?.reason,
+    opportunity:a?s.search.designs?.find(d=>d.hold===a.rule.hold && d.range===a.rule.range):s.search?.designs?.[0],
     active:a && {at:a.at,formula:a.formula,threshold:a.rule.threshold,hold:a.rule.hold,maxCost:a.rule.maxCost,
       screen:a.screen,forward:summary(a.completed)},
     pending:p && {symbol:p.trade.symbol,side:p.trade.side,peer:p.peer,stage:p.entry?'Awaiting exit':'Awaiting entry'},

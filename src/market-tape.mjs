@@ -5,7 +5,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 const encode = value => Buffer.from(JSON.stringify(value));
 const check = (ok, error) => { if (!ok) throw new Error(error); };
 const MiB = 1048576;
-const format = 36;
+const format = 37;
 const modelEndpoint='http://127.0.0.1:18174/v1/chat/completions';
 
 // The only non-GET resource is a local, credential-free inference call.
@@ -47,7 +47,7 @@ function head(tape,venue,pointer=tape.current()) {
 // A new study can learn from already-sealed captures. Anchor at the
 // parent record, never the current tape head, including during replay.
 function* earlierSamples(tape,prev,scope=false) {
-  const disclosures=scope===true,extended=scope==='stock-sweep'||disclosures;
+  const disclosures=scope===true,extended=scope==='stock-sweep'||scope==='search'||disclosures;
   const samples=[];
   let r=prev;
   const limit=extended ? 512 : 140;
