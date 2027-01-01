@@ -1,0 +1,159 @@
+import {digest,unit} from './experiment.mjs';
+import {measureHitRateAndExpectancy} from '@red-cup-engineering/transaction-cost-replay-service';
+import {pairedEvidence} from './validation.mjs';
+
+// Exchange clocks locate the external observation. Only local receipt can
+// start a simulated trade. Never use a subscription snapshot as a trigger.
+export const channels = [
+  {name:'Kraken',url:'wss://ws.kraken.com/v2',subscribe:{method:'subscribe',
+    params:{channel:'ticker',event_trigger:'bbo',symbol:['BTC/USD','ETH/USD']}}},
+  {name:'Coinbase',url:'wss://ws-feed.exchange.coinbase.com',subscribe:{
+    type:'subscribe',channels:['ticker'],product_ids:['BTC-USD','ETH-USD']}}
+];
+
+export function update(feed,packet,received) {
+  const kraken=feed==='Kraken';
+  if(kraken ? packet.channel!=='ticker'||packet.type!=='update' :
+      feed!=='Coinbase'||packet.type!=='ticker') return;
+  const x=kraken?packet.data?.[0]:packet;
+  if(!x) return;
+  const key=kraken?x.symbol:x.product_id;
+  if(!['BTC','ETH'].some(a=>key===a+(kraken?'/USD':'-USD'))) return;
+  const [bid,ask,b,a]=(kraken?[x.bid,x.ask,x.bid_qty,x.ask_qty]:
+    [x.best_bid,x.best_ask,x.best_bid_size,x.best_ask_size]).map(Number);
+  const stamp=kraken?x.timestamp:x.time;
+  const event=Date.parse(stamp);
+  if(!(event<=received && received-event<2500 && bid>0 && ask>bid && ask<bid*1.01 &&
+    a>0 && b>0 && Number.isFinite(a+b+ask))) return;
+  return {feed,asset:key.slice(0,3),stamp,event,received,bid,ask,b,a};
+}
+
+const mid=q=>(q.bid+q.ask)/2;
+const pressure=q=>(q.b-q.a)/(q.b+q.a);
+const change=(q,p)=>10000*(mid(q)/mid(p)-1);
+
+// A source can lead while its price is unchanged. Look for replenishment
+// or depletion, a move at the other venue, and confirmation across assets.
+export function observe(cache,q) {
+  const {feed,asset,received}=q;
+  const rows=cache.get(feed+asset)??[],prev=rows.at(-1);
+  if(prev && (prev.received>received || prev.event>q.event || (prev.event===q.event && prev.stamp>=q.stamp))) return;
+  const recent=rows.filter(r=>received-r.received<=8000);
+  cache.set(feed+asset,[...recent.slice(-63),q]);
+  if(!recent.length) return;
+  const start=recent[0],p=recent.at(-1);
+  const values={pressure:pressure(q),depletion:pressure(q)-pressure(p),jump:change(q,start)};
+  if(q.bid===p.bid && q.ask===p.ask) values.beforeReprice=values.depletion;
+  const peers=[];
+  for(const [other,key,field] of [[feed==='Kraken'?'Coinbase':'Kraken',asset,'basis'],
+    [feed,asset==='ETH'?'BTC':'ETH','relative']]) {
+    const history=cache.get(other+key)?.filter(r=>received-r.received<=8000);
+    const last=history?.at(-1);
+    if(!last || last.received>received || received-last.received>3000) continue;
+    peers.push(history[0],last);
+    values[field]=values.jump-change(last,history[0]);
+    if(field==='basis') values.agreement=pressure(q)+pressure(last);
+  }
+  const scores=recent.slice(1).map((r,i)=>Math.abs(pressure(r)-pressure(recent[i]))).sort((a,b)=>a-b);
+  const threshold=Math.max(.08,scores[Math.floor(scores.length*.75)]??0);
+  if(Math.abs(values.depletion)<threshold && Math.abs(values.jump)<.35 && Math.abs(values.pressure)<.85) return;
+  return {asset,feed,event:q.event,received,values,threshold,evidence:{start,p,q,peers}};
+}
+
+const bp=(value,base)=>10000*value/base;
+const match=(r,x)=>x.feed===r.feed && x.values[r.field]*r.sign>=r.cut;
+const mean=xs=>xs.reduce((s,x)=>s+x,0)/xs.length;
+
+// Compare independently funded, non-overlapping windows within one
+// instrument family. Zero for a lapsed entry, total loss for a missing exit.
+export function discover(history,feed) {
+  const rows=history.filter(x=>x.feed===feed);
+  if(rows.length<6) return null;
+  let best=null;
+  for(const field of new Set(rows.flatMap(x=>Object.keys(x.values)))) for(const sign of [1,-1]) {
+    const levels=rows.map(x=>sign*x.values[field]).filter(x=>x>0).sort((a,b)=>a-b);
+    for(const cut of new Set([levels[0],levels[Math.floor(levels.length/2)]])) {
+      if(!cut) continue;
+      const subset=rows.filter(x=>match({feed,field,sign,cut},x));
+      if(subset.length<4) continue;
+      for(const side of Object.keys(subset[0].sides)) {
+        const a=subset.map(x=>x.sides[side]);
+        if(a.filter(r=>r.filled).length<4) continue;
+        const score=Math.min(mean(a.map(r=>r.stress)),mean(a.map(r=>r.net-r.wait)),
+          mean(a.map(r=>r.net))-mean(rows.map(x=>x.sides[side].net)));
+        if(!best || score>best.score) best={feed,field,sign,cut,side,score,fit:subset.length};
+      }
+    }
+  }
+  return best;
+}
+
+// All prices and per-lot fees are integer millionths of USD. Each arm
+// simulates an immediate-or-cancel purchase with the same frozen limit.
+// An unobserved sale cannot silently erase an already purchased lot.
+export function plan(signal,target,prior,history) {
+  const {received,feed,asset}=signal;
+  if(!Number.isSafeInteger(received) || !(signal.event<=received && prior.at<received &&
+    (asset==='stocks' || prior.at<signal.event) &&
+    prior.at>=prior.time && received-prior.time<15000 && target.rule===prior.rule &&
+    target.asset===asset && (!target.close || received+45000<target.close))) return;
+  const rule=discover(history,feed);
+  const side=rule && match(rule,signal)?rule.side:null;
+  const limits=Object.fromEntries(Object.entries(prior.sides).map(([name,b])=>
+    [name,b.ask+target.tolerance]));
+  if(!Object.keys(limits).length) return;
+  const id=digest([asset,target.rule,feed,signal.accession??signal.evidence.q.stamp]);
+  return {version:1,id,signal,target,prior,rule,side,limits};
+}
+
+export const stages=[500,12000,32000];
+export function admissible(p,book,index) {
+  const start=p.signal.received+stages[index];
+  return !!book && book.rule===p.target.rule && book.sent>=start && book.at>=book.sent &&
+    book.at<=start+7500 && book.time>=start && book.time<=book.at &&
+    (!p.target.close || book.at<p.target.close);
+}
+
+function compare(p,books,name) {
+  const [first,delayed,exit]=books.map(b=>b?.sides[name]);
+  const reference=p.prior.sides[name],limit=p.limits[name];
+  const capital=p.target.binary?unit:limit+reference.entryFee;
+  const price=(book,scale)=>scale===1?book:book?.large;
+  function simulate(entry,scale,stress) {
+    const buy=price(entry,scale),sell=price(exit,scale);
+    if(!buy || buy.worst>limit) return {net:0,filled:false,reason:buy?'Limit exceeded':'No fresh depth'};
+    const debit=buy.ask+buy.entryFee;
+    if(!sell) return {filled:true,net:bp(-debit,capital),reason:'Unpriced exit, full debit reserved'};
+    const fees=buy.entryFee+sell.exitFee;
+    const net=sell.bid-buy.ask-fees*(stress?2:1);
+    return {filled:true,net:bp(net,capital),fees,profit:net};
+  }
+  const trade=simulate(first,1,false);
+  return {...trade,capital,wait:simulate(delayed,1,false).net,stress:simulate(first,1,true).net,
+    large:simulate(first,10,false),before:first?bp(mid(first)-mid(reference),capital):null,
+    remaining:exit&&first?bp(mid(exit)-mid(first),capital):null};
+}
+
+export function settle(p,captures) {
+  if(p.version!==1 || captures.length!==3) throw Error('Invalid event sequence');
+  const books=captures.map((b,i)=>admissible(p,b,i)?b:null);
+  const {feed,asset,values,event,received}=p.signal;
+  const sides=Object.fromEntries(Object.keys(p.limits).map(name=>[name,compare(p,books,name)]));
+  return {id:p.id,asset,feed,values,received,sourceLag:received-event,symbol:p.target.symbol,
+    missing:books.filter(x=>!x).length,entryLag:books[0]?books[0].at-received:null,
+    side:p.side,sides};
+}
+
+export function summarize(rows) {
+  if(!rows.length) return {n:0};
+  const lead=rows.map(x=>x.net-x.wait);
+  const marked=rows.filter(r=>r.filled && r.remaining!==null);
+  const unchanged=marked.filter(r=>r.before===0);
+  const {expectancy,hitRate}=measureHitRateAndExpectancy(rows.map(x=>x.net));
+  return {n:rows.length,filled:rows.filter(x=>x.filled).length,unpriced:rows.filter(x=>x.filled&&x.reason).length,
+    beforeReprice:unchanged.length,unchangedNet:unchanged.length?mean(unchanged.map(r=>r.net)):null,
+    prior:marked.length?mean(marked.map(r=>r.before)):null,remaining:marked.length?mean(marked.map(r=>r.remaining)):null,
+    net:expectancy,hitRate,wait:mean(rows.map(x=>x.wait)),lead:mean(lead),stress:mean(rows.map(x=>x.stress)),
+    large:mean(rows.map(x=>x.large.net)),largeFills:rows.filter(x=>x.large.filled).length,
+    ...(rows.length>=16 && {leadFloor:pairedEvidence(lead,4).bootstrap.lower})};
+}
