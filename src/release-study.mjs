@@ -7,6 +7,16 @@ export {readRelease,releases,releaseOrigins} from '@red-cup-engineering/economic
 const day=86400000;
 const mean=xs=>xs.reduce((sum,x)=>sum+x,0)/xs.length;
 
+// A daily baseline can outlive the narrow window for initiating a study.
+// Add cache residence to elapsed time since first local receipt. Never
+// let a restart, a duplicate delivery or a fresh book reset the deadline.
+export function releaseDeadline(source,row) {
+  if(source.grid) return Math.min(row.expiry,row.event+300000);
+  if(source.station) return Math.min(row.expiry,row.event+720000);
+  if(source.currency) return Math.min(row.expiry,row.observed+900000-(row.cacheAgeMs??900000));
+  return row.expiry;
+}
+
 // A refresh of the same edition never resets its clock. A revision requires
 // changed measurements for the same period, not a changing HTML wrapper.
 export function revision(previous,source,row,recent=[],season=[]) {
