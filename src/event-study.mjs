@@ -199,7 +199,7 @@ export function plan(signal,target,prior,history) {
   // instrument-specific quotes and costs on each individual observation.
   const sample=link && link.method!=='Filing'?history.filter(r=>r.link?.key===link.key):history;
   let edge,rule,side;
-  if(target.study===6) {
+  if(target.study===7 || target.study===6) {
     edge=edgeStudy(sample,signal,target,prior);
     rule=edge.status==='Test prospectively'?edge:null;
     side=rule?.side??null;
@@ -290,21 +290,41 @@ export function settle(p,captures) {
   const {feed,asset,values,event,received}=p.signal;
   const checked=p.version===3;
   const path=checked?books.filter((_,i)=>i%2===0).map((a,i)=>persistent(a,books[2*i+1])):books;
-  const results=exit=>Object.fromEntries(Object.keys(p.limits).map(name=>{
-    const cost=compare(p,[path[0],path[1],path[exit]],name);
+  const flexible=p.target.study===7;
+  const times=[500,12000,...(p.target.exits??[32000])];
+  const results=(exit,entry=0)=>Object.fromEntries(Object.keys(p.limits).map(name=>{
+    const other=entry===0?1:0;
+    const cost=compare(p,[path[entry],path[other],path[exit]],name);
     if(checked) {
-      const first=compare(p,[books[0],books[2],books[2*exit]],name);
+      const first=compare(p,[books[2*entry],books[2*other],books[2*exit]],name);
       cost.displayed=first.filled;
       cost.indicated=first.net;
     }
     return [name,cost];
   }));
-  const horizons=p.version>=2?p.target.exits.map((hold,i)=>({hold,sides:results(i+2)})):null;
-  const hold=p.rule?.hold??(p.edge?.version===6?p.edge.hold:undefined)??32000;
-  const sides=horizons?horizons.find(x=>x.hold===hold).sides:results(2);
-  const timing=p.edge?.version===6?attribution(p,sides):null;
+  const horizons=p.version>=2?p.target.exits.map((hold,i)=>{
+    const sides=results(i+2);
+    if(!flexible) return {hold,sides};
+    const later={};
+    for(let k=1;k<i+2;k++) later[times[k]]=results(i+2,k);
+    // Use the best of the other same-direction entries as a deliberately
+    // difficult control. Missing observations cannot confer timing credit.
+    const options=[sides,...Object.values(later)];
+    for(const arm of options) for(const [name,q] of Object.entries(arm)) {
+      const others=options.filter(x=>x!==arm).map(x=>x[name]);
+      q.waitMissing=others.some(x=>x.before==null || x.remaining==null);
+      q.wait=Math.max(...others.map(x=>x.net));
+    }
+    return {hold,sides,later};
+  }):null;
+  const hold=p.rule?.hold??(p.edge?.version>=6?p.edge.hold:undefined)??32000;
+  const h=horizons?.find(x=>x.hold===hold);
+  const entry=flexible?p.edge?.entry??500:500;
+  const sides=!h?results(2):entry===500?h.sides:h.later[entry];
+  const first=books[times.indexOf(entry)*(checked?2:1)];
+  const timing=p.edge?.version>=6?attribution(p,sides):null;
   return {id:p.id,asset,feed,values,received,...(p.signal.acquisition && {acquisition:p.signal.acquisition}),...(timing && {timing}),sourceLag:received-event,symbol:p.target.symbol,
-    missing:books.filter(x=>!x).length,entryLag:books[0]?books[0].at-received:null,
+    missing:books.filter(x=>!x).length,...(flexible && {entry}),entryLag:first?first.at-received:null,
     ...(checked && {link:p.target.link}),...(p.edge && {edge:p.edge}),side:p.side,sides,...(horizons && {horizons,hold,...((p.signal.release || checked) && {accession:p.signal.accession}),observed:p.signal.observed??received,decision:p.rule})};
 }
 

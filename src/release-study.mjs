@@ -80,14 +80,16 @@ export function expect(source,row,recent,season=[]) {
 }
 
 export const exitsFor=asset=>['BTC','ETH'].includes(asset)?[32000,60000,120000]:
-  ['NewYork','Texas','Weather'].includes(asset)?[32000,90000,210000]:[32000,300000,1800000];
+  ['NewYork','Texas','Weather','Sectors'].includes(asset)?[32000,90000,210000]:[32000,300000,1800000];
 
 // Only predictions made before entry are evidence for a source. Time
 // blocks group repeated events. They cannot certify a searched strategy.
 // Keep daily forward payoffs beyond the learner's 192-event memory.
 // One busy afternoon must never count as independent days of replication.
 export function accumulate(days,row) {
-  if(!row.side || !row.horizons) return days;
+  if(!row.horizons) return days;
+  const benchmark=row.edge?.version===7 && row.edge.status==='No current surplus' && row.edge.benchmark;
+  if(!row.side && !benchmark) return days;
   const date=Math.floor(row.received/day),r=row.sides[row.side];
   const next={...days};
   const add=key=>{
@@ -95,15 +97,45 @@ export function accumulate(days,row) {
     const last=list.find(d=>d.date===date)??{date,n:0,net:0,stress:0,lead:0,unpriced:0};
     const updated={date,n:last.n+1,net:last.net+r.net,stress:last.stress+r.stress,
       lead:last.lead+r.net-r.wait,unpriced:last.unpriced+Number(r.filled && !!r.reason)};
-    if(row.link?.protocol===4) updated.failed=(last.failed??0)+Number(!r.filled || !!r.reason);
+    if(row.link?.protocol===4) updated.failed=(last.failed??0)+Number(!r.filled || !!r.reason || !!r.waitMissing);
     next[key]=[...list.filter(d=>d.date!==date),updated].sort((a,b)=>a.date-b.date).slice(-64);
   };
-  add(JSON.stringify([row.feed,row.hold]));
-  if(row.link?.protocol===4) {
+  if(row.side) add(JSON.stringify([row.feed,row.hold]));
+  if(row.edge?.version===7) {
+    const control=row.edge.benchmark?row.sides[row.edge.control]:null;
+    const list=days.timing??[];
+    const previous=list.find(d=>d.date===date)??{date,n:0,net:0,stress:0,lead:0,increment:0,late:0,missing:0};
+    const absent=row.side && (!r.filled || r.reason || r.waitMissing) || row.edge.benchmark && (!control?.filled || control.reason);
+    const updated={date,n:previous.n+Number(!!row.side),net:previous.net+(r?.net??0),stress:previous.stress+(r?.stress??0),
+      lead:previous.lead+(r?r.net-r.wait:0),increment:previous.increment+(r?.stress??0)-(control?.stress??0),
+      late:previous.late+Number(!!row.side && row.entry>500),missing:previous.missing+Number(!!absent)};
+    next.timing=[...list.filter(d=>d.date!==date),updated].sort((a,b)=>a.date-b.date).slice(-64);
+  }
+  if(row.side && row.link?.protocol===4) {
     add('policy');
     add(JSON.stringify(['exposure',row.feed,row.link.key]));
   }
   return next;
+}
+
+// Evaluate the rolling selection policy once per completed UTC date.
+// Require an independent chronological replication against all three
+// controls. Never let the current day enter either period.
+export function repeatability(days,now,streams) {
+  const rows=(days.timing??[]).filter(d=>d.date<Math.floor(now/day));
+  const count=k=>rows.reduce((n,d)=>n+d[k],0);
+  const summary={dates:rows.length,trades:count('n'),delayed:count('late'),missing:count('missing')};
+  if(summary.missing) return {...summary,status:'Incomplete clock comparison'};
+  if(rows.filter(r=>r.n).length<36) return {...summary,status:'Collecting later dates'};
+  const check=period=>{
+    const scores=['stress','lead','increment'].map(k=>pairedEvidence(period.map(d=>d[k]/Math.max(1,d.n)),2));
+    const floor=Math.min(...scores.map(s=>s.bootstrap.lower));
+    const adjusted=Math.min(1,Math.max(...scores.map(s=>s.signTail))*streams);
+    return {floor,adjusted,dates:period.length,passed:floor>0 && adjusted<=.05};
+  };
+  const cut=Math.floor(rows.length/2);
+  const first=check(rows.slice(0,cut)),repeat=check(rows.slice(cut));
+  return {...summary,first,repeat,status:first.passed && repeat.passed?'Replicated in simulation':'Advantage unconfirmed'};
 }
 
 function evidence(dates) {
@@ -112,7 +144,7 @@ function evidence(dates) {
   if(dates.length<16) return result;
   const lower=f=>pairedEvidence(dates.map(d=>d[f]/d.n),4).bootstrap.lower;
   const stressed=lower('stress'),lead=lower('lead');
-  return {...result,stressed,lead,status:Math.min(stressed,lead)>0 && !dates.some(d=>d.unpriced)?
+  return {...result,stressed,lead,status:Math.min(stressed,lead)>0 && !dates.some(d=>d.unpriced || d.failed)?
     'Positive screen, needs replication':'No demonstrated advantage'};
 }
 
@@ -123,7 +155,7 @@ export function comparisons(rows,days=rows.reduce(accumulate,{})) {
     const g=groups.get(key)??{feed:row.feed,hold:h.hold,control:[],selected:[],paired:[]};
     g.control.push(h.sides.buy??h.sides.yes);
     if(row.side) {
-      g.paired.push(h.sides[row.side].net-row.horizons[0].sides[row.side].net);
+      if(!row.entry || row.entry===500) g.paired.push(h.sides[row.side].net-row.horizons[0].sides[row.side].net);
       if(row.hold===h.hold) g.selected.push(row);
     }
     groups.set(key,g);

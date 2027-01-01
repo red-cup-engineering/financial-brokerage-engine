@@ -2,6 +2,7 @@ import {diagnosis,minimum,sample} from './edge.mjs';
 import {digest,unit} from './experiment.mjs';
 import {pairedEvidence} from './validation.mjs';
 import {allocate} from './allocation.mjs';
+export {sectorCandidates,sectorScreen,chooseSector,sectorObservation,quoteFrame} from './sector-response.mjs';
 
 const words=text=>new Set((text.toLowerCase().match(/[a-z]{3,}/gu)??[])
   .map(w=>w.replace(/ies$/u,'y').replace(/([^as])s$/u,'$1')).filter(w=>!['the','and','for','with'].includes(w)));

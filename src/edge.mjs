@@ -63,10 +63,15 @@ function terms(rows) {
 }
 const measurement=(r,term)=>term.reduce((x,f)=>x*((read(r,f.key)-f.center)/f.scale),1);
 
-function fit(rows,index,term,fields,early=false) {
+function atEntry(h,entry) {
+  return entry===500?h.sides:h.later?.[entry];
+}
+function fit(rows,index,term,fields,early=false,entry=500) {
   const data=[];
   for(const r of rows) {
-    const q=quote(r.horizons[index]),x=measurement(r,term);
+    const sides=atEntry(r.horizons[index],entry);
+    if(!sides) continue;
+    const q=sides.buy??sides.yes,x=measurement(r,term);
     if(!finite(x) || !complete(r.values,fields) || !finite(early?q.before:q.remaining)) continue;
     const features=vector(r.values,fields);
     data.push({features,x:x||0,target:(early?q.before:q.remaining)||0,cost:priced(q)?q.remaining-q.stress:undefined});
@@ -78,7 +83,7 @@ function fit(rows,index,term,fields,early=false) {
   const full=ridge(data.map(d=>({...d,features:[...d.features,d.x]})));
   const error=Math.sqrt(mean(data.map(d=>(d.target-predictDeterministicRidge(full,[...d.features,d.x]))**2)));
   const baseError=Math.sqrt(mean(data.map(d=>(d.target-predictDeterministicRidge(base,d.features))**2)));
-  return {base,full,error,baseError,index,term,fields,friction:early?0:mean(costs)};
+  return {base,full,error,baseError,index,entry,term,fields,friction:early?0:mean(costs)};
 }
 
 function forecast(model,r,binary,current) {
@@ -105,7 +110,9 @@ function evaluate(model,rows,binary) {
   for(const r of rows) {
     const f=forecast(model,r,binary);
     if(!f || !finite(f.surplus)) continue;
-    const h=r.horizons[model.index],q=quote(h),trade=h.sides[f.side],control=h.sides[f.control];
+    const h=r.horizons[model.index],sides=atEntry(h,model.entry);
+    if(!sides) {missing++;continue;}
+    const q=sides.buy??sides.yes,trade=sides[f.side],control=sides[f.control];
     if(finite(q.remaining)) {
       scored++;error+=(f.estimate-q.remaining)**2;flat+=q.remaining**2;baseline+=(f.price-q.remaining)**2;
     }
@@ -171,7 +178,7 @@ export function edgeStudy(history,signal,target,prior) {
   const {binary,exits}=target;
   const rows=sample(history,signal,exits),count=rows.length;
   const n=Math.floor(count/4),train=rows.slice(0,count-2*n);
-  const result={version:6,count,reason:diagnosis(train),tried:0,status:'Collecting observations'};
+  const result={version:target.study===7?7:6,count,reason:diagnosis(train),tried:0,status:'Collecting observations'};
   if(count<minimum) return result;
   const select=rows.slice(count-2*n,count-n),reserve=rows.slice(-n);
   const fields=market.filter(k=>train.every(r=>finite(r.values[k])));
@@ -179,8 +186,12 @@ export function edgeStudy(history,signal,target,prior) {
   const candidates=terms(train);
   result.arrival=timingStudy(candidates,train,select,reserve,fields,binary,signal);
   let best;
-  for(const term of candidates) for(const index of exits.keys()) {
-    const model=fit(train,index,term,fields);
+  // Select the entry and exit together. No reserved observation can
+  // choose a second clock after the original winner fails.
+  const clocks=exits.map((_,i)=>[500,...(result.version===7?
+    Object.keys(train[0].horizons[i].later??{}).map(Number):[])]);
+  for(const term of candidates) for(const index of exits.keys()) for(const entry of clocks[index]) {
+    const model=fit(train,index,term,fields,false,entry);
     if(!model) continue;
     result.tried++;
     const dev=evaluate(model,select,binary);
@@ -201,6 +212,6 @@ export function edgeStudy(history,signal,target,prior) {
   const status=!assessed?'Selection · '+dev.status:assessed.status!=='Passed'?'Reserved · '+assessed.status:
     !current?'Missing measurement':!current.trade?'No current surplus':'Test prospectively';
   return {...result,method:model.term.length===1?'Level':'Interaction',field:model.term.map(t=>t.key).join(' × '),
-    hold:exits[model.index],fit:train.length,split:select[0].received,reserved:reserve[0].received,
+    entry:model.entry,hold:exits[model.index],fit:train.length,split:select[0].received,reserved:reserve[0].received,
     model,dev,assessed,...current,status};
 }
