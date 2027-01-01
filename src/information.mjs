@@ -142,16 +142,21 @@ function learn(s,at) {
       }
     }
   }
-  const winner=candidates.sort((a,b)=>b.quality-a.quality || b.fit.n-a.fit.n)
-    .find(c=>!s.retired.slice(-3).some(r=>r.rule.field===c.rule.field && r.rule.feed===c.rule.feed &&
-      r.rule.hold===c.rule.hold && r.rule.side===c.rule.side && r.rule.polarity===c.rule.polarity));
   s.tested=candidates.length;
-  if(winner) s.active={id:digest([s.stream,at,winner.rule]),at,...winner,rows:[],missed:0};
+  // An open slow experiment must not block discovery on a faster feed.
+  // Compare the rule to later signals of the same kind only.
+  for(const c of candidates.sort((a,b)=>b.quality-a.quality || b.fit.n-a.fit.n)) {
+    const {rule}=c;
+    if(s.trials.some(a=>a.rule.feed===rule.feed)) continue;
+    if(s.retired.slice(-8).some(r=>at-r.at<3600000 && r.rule.field===rule.field &&
+      r.rule.feed===rule.feed && r.rule.hold===rule.hold && r.rule.side===rule.side &&
+      r.rule.polarity===rule.polarity)) continue;
+    s.trials.push({id:digest([s.stream,at,rule]),at,...c,rows:[],missed:0});
+  }
 }
-function retire(s,at,reason) {
-  const a=s.active;
+function retire(s,a,at,reason) {
   s.retired=[...s.retired,{at,reason,rule:a.rule,forward:verdict(a.rows)}].slice(-12);
-  delete s.active;
+  s.trials=s.trials.filter(t=>t!==a);
 }
 const price=q=>({at:q.time,received:q.received,ask:q.ask,bid:q.bid,fee:q.fee,source:q.source});
 function close(s,p,q,at) {
@@ -162,13 +167,13 @@ function close(s,p,q,at) {
   s.closed++;
   const baseline=results[binary && p.values.volume<0?1:0];
   s.last={...row,source:p.source,event:p.event,early:p.early,late:p.late,exit:price(q),before:p.before,result:baseline};
-  if(p.trial && p.trial===s.active?.id && p.age===s.active.rule.hold) {
-    const a=s.active;
+  const a=s.trials.find(t=>t.id===p.trial);
+  if(a && p.age===a.rule.hold) {
     const outcome=results.find(r=>r.side===a.rule.side);
     a.rows=[...a.rows,{at:p.early.received,result:outcome}].slice(-256);
     delete a.busy;
     const test=metrics(a.rows.slice(-4).map(r=>r.result));
-    if(test.n===4 && Math.min(test.stress,test.advantage,test.vsMomentum??Infinity)<=0) retire(s,at,'Failed later comparisons');
+    if(test.n===4 && Math.min(test.stress,test.advantage,test.vsMomentum??Infinity)<=0) retire(s,a,at,'Failed later comparisons');
   }
 }
 
@@ -229,9 +234,14 @@ export function timingStudy(prior,stream,frame,archive,evidence) {
 // book. For a delayed source the receipt, not its publication, starts entry.
 // All clocks in UTC ms. Only a different, strictly newer quote can advance.
 export function informationStudy(previous,stream,at,signals,frame,status={}) {
-  const s=structuredClone(previous??{version:1,stream,seen:[],open:[],history:[],retired:[],
+  const s=structuredClone(previous??{version:2,trials:[],stream,seen:[],open:[],history:[],retired:[],
     prior:[],registered:0,closed:0,missed:0,cycles:0});
-  if(s.stream!==stream || s.version!==1 || !Number.isSafeInteger(at)) throw Error('invalid-information-stream');
+  if(s.version===1) {
+    s.trials=s.active?[s.active]:[];
+    delete s.active;
+    s.version=2;
+  }
+  if(s.stream!==stream || s.version!==2 || !Number.isSafeInteger(at)) throw Error('invalid-information-stream');
   if(at<=s.at) return s;
   s.at=at;
   s.cycles++;
@@ -248,7 +258,7 @@ export function informationStudy(previous,stream,at,signals,frame,status={}) {
     const {event,received,source,rule,symbol,feed,values}=signal;
     const decision=signal.scheduled??received;
     if(!Number.isSafeInteger(decision) || decision<received || decision>at ||
-      (decision!==received && (stream!=='stocks' || signal.feed!=='SEC 8-K' || at-event>=4*86400000))) continue;
+      (decision!==received && (stream!=='stocks' || !['SEC 8-K','SEC Form 4'].includes(signal.feed) || at-event>=4*86400000))) continue;
     if(!source || !rule || !feed || !symbol || !Number.isSafeInteger(received) || !Number.isSafeInteger(event) ||
       event>received || received>at || at-decision>gap || !Object.keys(values).length ||
       !Object.values(values).every(Number.isFinite)) continue;
@@ -261,7 +271,7 @@ export function informationStudy(previous,stream,at,signals,frame,status={}) {
     const prior=anchor && anchor.received<event && anchor.source===signal.reference &&
       anchor.at<=anchor.received && event-anchor.received<=gap?anchor:before && price(before);
     const p={...signal,key,before:prior,age:0};
-    const a=s.active;
+    const a=s.trials.find(t=>t.rule.feed===feed);
     if(a && !a.busy && received>a.at && qualifies(a.rule,p)) {
       a.busy=key;
       p.trial=a.id;
@@ -277,9 +287,10 @@ export function informationStudy(previous,stream,at,signals,frame,status={}) {
     if((fresh?q.received:at)-since>gap || !fresh) {
       if(!p.early && at-since<gap) return true;
       s.missed++;
-      if(p.trial && p.trial===s.active?.id && s.active.busy===p.key) {
-        s.active.missed++;
-        retire(s,at,'Missing execution quote');
+      const active=s.trials.find(t=>t.id===p.trial && t.busy===p.key);
+      if(active) {
+        active.missed++;
+        retire(s,active,at,'Missing execution quote');
       }
       return false;
     }
@@ -293,15 +304,15 @@ export function informationStudy(previous,stream,at,signals,frame,status={}) {
   s.prior=[...quotes.values()].filter(Boolean).map(q=>({...price(q),time:q.time,rule:q.rule,symbol:q.symbol}));
   s.seen=s.seen.slice(-512);
   s.history=s.history.slice(-512);
-  if(s.active && !s.active.busy && at-s.active.at>86400000 && !s.active.rows.length)
-    retire(s,at,'No later occurrences');
-  if(!s.status.historical && !s.active && s.history.length>=4) learn(s,at);
+  for(const a of s.trials) if(!a.busy && at-(a.rows.at(-1)?.at??a.at)>86400000)
+    retire(s,a,at,'No later occurrences');
+  if(!s.status.historical && s.history.length>=4) learn(s,at);
   return s;
 }
 
 export function informationReport(s) {
   if(!s) return;
-  const a=s.active,p=s.last;
+  const p=s.last;
   const byFeed=new Map();
   for(const row of s.history) {
     if(row.historical) continue;
@@ -312,7 +323,7 @@ export function informationReport(s) {
   return {stream:s.stream,historical:s.historical??0,registered:s.registered,closed:s.closed,missed:s.missed,open:s.open.length,
     sources:Object.fromEntries(Object.entries(s.status).filter(([key])=>key!=='visits')),waiting:s.waiting?.length,retired:s.retired.length,tested:s.tested??0,
     screening:[...byFeed.values()].map(({feed,hold,rows})=>({feed,hold,...metrics(rows)})),
-    active:a && {at:a.at,rule:a.rule,fit:a.fit,forward:verdict(a.rows)},
+    trials:(s.trials??(s.active?[s.active]:[])).map(a=>({at:a.at,rule:a.rule,fit:a.fit,forward:verdict(a.rows)})),
     latest:p && {symbol:p.symbol,feed:p.feed,at:p.end,hold:p.hold,side:p.result.side,
       sourceLag:p.received-p.event,entryLag:p.early.received-p.received,
       wait:p.late.received-p.early.received,...p.result}};
