@@ -56,10 +56,20 @@ export function observe(cache,q) {
     values[field]=values.jump-change(last,history[0]);
     if(field==='basis') values.agreement=pressure(q)+pressure(last);
   }
+  // Compare the incoming depth with the source's own recent distribution.
+  // Freeze the prior ticks in the observation. Do not move the baseline
+  // with the queue change whose information content we are testing.
+  const depth=recent.slice(-16);
+  if(depth.length>=4 && received-depth[0].received>=250) {
+    const imbalance=depth.map(pressure);
+    values.pressureSurprise=pressure(q)-mean(imbalance);
+    values.depthShock=Math.log((q.a+q.b)/mean(depth.map(x=>x.a+x.b)));
+    values.flowDivergence=values.pressureSurprise-Math.sign(values.jump)*Math.abs(pressure(q));
+  }
   const scores=recent.slice(1).map((r,i)=>Math.abs(pressure(r)-pressure(recent[i]))).sort((a,b)=>a-b);
   const threshold=Math.max(.08,scores[Math.floor(scores.length*.75)]??0);
   if(Math.abs(values.depletion)<threshold && Math.abs(values.jump)<.35 && Math.abs(values.pressure)<.85) return;
-  return {asset,feed,event:q.event,received,values,threshold,evidence:{start,p,q,peers}};
+  return {asset,feed,event:q.event,received,values,threshold,evidence:{start,p,q,peers,depth}};
 }
 
 const bp=(value,base)=>10000*value/base;
@@ -105,14 +115,17 @@ export function plan(signal,target,prior,history) {
     exits.some((t,i)=>!Number.isSafeInteger(t)||t>3600000||(i && t-exits[i-1]<10000)) ||
     (target.close && received+exits.at(-1)+7500>=target.close))) return;
   const link=target.link;
-  const sample=link?history.filter(r=>r.link?.key===link.key):history;
+  // Filing item flags vary across issuers. Pool by filing feed, retaining
+  // instrument-specific quotes and costs on each individual observation.
+  const sample=link && link.method!=='Filing'?history.filter(r=>r.link?.key===link.key):history;
   let edge,rule,side;
-  if(target.study===5) {
+  if(target.study===6) {
     edge=edgeStudy(sample,signal,target,prior);
     rule=edge.status==='Test prospectively'?edge:null;
     side=rule?.side??null;
   } else {
-    // Reproduce previously sealed experiments with their original rule.
+    if(target.study!=null) throw Error('Unsupported study for new decision');
+    // Unversioned fixture plans can still exercise the original execution rules.
     const fitted=exits?chooseExit(sample,feed,exits):discover(history,feed);
     rule=link?.protocol===4 && !(fitted?.score>0)?null:fitted;
     side=rule && match(rule,signal)?rule.side:null;
@@ -152,7 +165,7 @@ function compare(p,books,name) {
     return {filled:true,net:bp(net,capital),fees,profit:net};
   }
   const trade=simulate(first,1,false);
-  return {...trade,capital,wait:simulate(delayed,1,false).net,stress:simulate(first,1,true).net,
+  return {...trade,capital,...(p.target.study===6 && {waitMissing:!delayed || !exit}),wait:simulate(delayed,1,false).net,stress:simulate(first,1,true).net,
     large:simulate(first,10,false),before:first?bp(mid(first)-mid(reference),capital):null,
     remaining:exit&&first?bp(mid(exit)-mid(first),capital):null};
 }
@@ -171,6 +184,26 @@ export function persistent(a,b) {
   return {sides};
 }
 
+// Report what an executable book left after decision latency. A move
+// toward a forecast before entry is consistent with earlier price
+// discovery. These observations cannot identify the cause of the move.
+function attribution(p,sides) {
+  const side=p.edge.side??(p.target.binary?'yes':'buy');
+  const q=sides[side],sign=side==='no'?-1:1;
+  const observed=p.signal.values.repricedBp;
+  const prior=Number.isFinite(observed)?sign*observed:null;
+  const {before,remaining}=q;
+  const record={side,prior,before,remaining};
+  if(before==null || remaining==null) return {...record,status:'Missing book'};
+  if(!q.filled || q.reason) return {...record,status:'Outside limit'};
+  const cost=remaining-q.stress;
+  const status=q.stress>0?'Move survived costs':
+    before>0 && before>=remaining?'Moved by entry':
+    prior>0 && prior>=remaining?'Moved by decision':
+    remaining>0?'Costs absorbed move':remaining===0?'No later move':'Adverse move';
+  return {...record,cost,stress:q.stress,status};
+}
+
 export function settle(p,captures) {
   if(![1,2,3].includes(p.version) || captures.length!==schedule(p).length) throw Error('Invalid event sequence');
   const books=captures.map((b,i)=>admissible(p,b,i)?b:null);
@@ -187,9 +220,10 @@ export function settle(p,captures) {
     return [name,cost];
   }));
   const horizons=p.version>=2?p.target.exits.map((hold,i)=>({hold,sides:results(i+2)})):null;
-  const hold=p.rule?.hold??32000;
+  const hold=p.rule?.hold??(p.edge?.version===6?p.edge.hold:undefined)??32000;
   const sides=horizons?horizons.find(x=>x.hold===hold).sides:results(2);
-  return {id:p.id,asset,feed,values,received,sourceLag:received-event,symbol:p.target.symbol,
+  const timing=p.edge?.version===6?attribution(p,sides):null;
+  return {id:p.id,asset,feed,values,received,...(timing && {timing}),sourceLag:received-event,symbol:p.target.symbol,
     missing:books.filter(x=>!x).length,entryLag:books[0]?books[0].at-received:null,
     ...(checked && {link:p.target.link}),...(p.edge && {edge:p.edge}),side:p.side,sides,...(horizons && {horizons,hold,...((p.signal.release || checked) && {accession:p.signal.accession}),observed:p.signal.observed??received,decision:p.rule})};
 }

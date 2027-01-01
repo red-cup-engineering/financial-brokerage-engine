@@ -1,4 +1,4 @@
-import {diagnosis} from './edge.mjs';
+import {diagnosis,minimum,sample} from './edge.mjs';
 import {digest,unit} from './experiment.mjs';
 import {pairedEvidence} from './validation.mjs';
 import {allocate} from './allocation.mjs';
@@ -194,13 +194,19 @@ export function shortlist(source,candidates,history,number,slots=2,signals=new M
     const mechanism=transmission(source,candidate,terms,hit);
     const record=track(prior.get(key)??[],Math.max(1,prior.size),days[JSON.stringify(['exposure',source.feed,key])]);
     const reason=diagnosis(prior.get(key)??[]);
-    const failed=record.trials>=10 && !record.gain;
+    // Keep one viable question in the rotation through a full split
+    // and eight subsequent decisions. The other slot keeps exploring.
+    const group=prior.get(key)??[],last=group.at(-1);
+    const exits=last?.horizons?.map(h=>h.hold);
+    const windows=exits?.length?sample(group,{feed:source.feed,received:Infinity},exits).length:0;
+    const replicating=windows>0 && windows<minimum+8 && record.miss<=record.trials/2;
+    const failed=(windows>=minimum+8 || record.trials>=6 && record.miss>record.trials/2) && !record.gain;
     const priority=record.gain>0?1000+record.gain:failed?-record.trials:
-      support+Number(record.trials>0)/4-record.miss/(record.trials+1);
+      support+(replicating?32+windows:0)+Number(record.trials>0)/4-record.miss/(record.trials+1);
     const link={key,sector,subject,terms,response,mechanism,reason,
       exposure:candidate.place?.code?candidate.place:undefined,witness:candidate.place?.source??hit?.source,
       excerpt:candidate.place?.excerpt??hit?.text.slice(0,240),
-      tested:record.trials,chosen:record.chosen,net:record.net,score:record.gain};
+      tested:record.trials,windows,chosen:record.chosen,net:record.net,score:record.gain};
     const penalty=reason==='Unreliable depth'?8:reason==='No repricing'?5:reason==='Costs dominate'?2:0;
     return {candidate,link,priority:priority+(mechanism?10:0)-penalty,tie:digest([source.feed,epoch,key])};
   }).filter(r=>r.link.mechanism || r.link.response);

@@ -1,6 +1,7 @@
+import {fitDeterministicRidge,predictDeterministicRidge} from '@red-cup-engineering/deterministic-ridge-fit-service';
 import {unit} from './experiment.mjs';
 
-// Predict the change from the decision midpoint to a later midpoint,
+// Predict the change from the first entry midpoint to a later midpoint,
 // never the value of a physical observation in dollars. All moves and
 // trading hurdles below are basis points of the same simulated capital.
 const mean=xs=>xs.reduce((a,b)=>a+b,0)/xs.length;
@@ -19,95 +20,186 @@ export function diagnosis(history) {
   return 'Unstable direction';
 }
 
-// Generate interactions from measured failure modes. A different
-// explanation changes which predictors are fitted on the *next* prefix.
-function feature(values,field,method) {
-  const x=values[field];
-  if(!Number.isFinite(x)) return;
-  if(method==='reversal') return -Math.abs(x)*values.repricedBp;
-  if(method==='friction') return x/(1+values.hurdleBp);
-  if(method==='persistence') return x/(1+values.ageSeconds);
-  if(method==='extremes') return x*Math.abs(x);
-  return x;
+// Compare the future move available from the first entry book with what
+// the destination market already predicts. These fields are never news.
+const market=['impliedYes','breakEvenYes','sinceCloseBp','repricedBp','spreadBp','hurdleBp','stressHurdleBp','ageSeconds'];
+const finite=Number.isFinite;
+const complete=(v,fields)=>fields.every(k=>finite(v[k]));
+const vector=(v,fields)=>fields.map(k=>v[k]||0);
+const ridge=samples=>fitDeterministicRidge({samples,lambda:1});
+export const minimum=24;
+const read=(r,key)=>r.values[key]??(r.feed==='SEC 8-K' && /^(Item |Joint )/.test(key)?0:undefined);
+
+// One completed, non-overlapping window per observation and relationship.
+// A concurrent capture cannot cross a split even if it completed first.
+export function sample(history,signal,exits) {
+  const seen=new Set(),rows=[];
+  let next=-Infinity;
+  const duration=exits.at(-1)+7500;
+  for(const r of history.slice().sort((a,b)=>a.received-b.received)) {
+    if(r.feed!==signal.feed || r.received<next || r.received+duration>=signal.received ||
+      !finite(r.values?.stressHurdleBp) || r.horizons?.length!==exits.length || r.horizons.some((h,i)=>h.hold!==exits[i])) continue;
+    const id=r.accession??r.id??r.received;
+    if(seen.has(id) || (signal.accession && id===signal.accession)) continue;
+    seen.add(id);
+    rows.push(r);
+    next=r.received+duration;
+  }
+  return rows;
 }
 
-function fit(train,exits,reason) {
-  const methods=['linear',reason==='Waiting wins'?'reversal':
-    reason==='Unreliable depth' || reason==='Costs dominate'?'friction':
-      reason==='No repricing'?'persistence':'extremes'];
-  const fields=[...new Set(train.flatMap(r=>Object.keys(r.values)))].sort();
-  let best,tried=0;
-  for(const [index,hold] of exits.entries()) {
-    const rows=train.map(r=>({values:r.values,q:quote(r.horizons[index])})).filter(r=>priced(r.q));
-    if(rows.length<8 || rows.length<train.length*.8) continue;
-    const friction=mean(rows.map(({q})=>gross(q)-q.stress));
-    for(const field of fields) for(const method of methods) {
-      const data=[];
-      for(const {values,q} of rows) {
-        const x=feature(values,field,method);
-        if(Number.isFinite(x)) data.push([x,gross(q)]);
-      }
-      if(data.length<8 || data.length<.8*rows.length) continue;
-      const center=mean(data.map(d=>d[0])),intercept=mean(data.map(d=>d[1]));
-      let xx=0,xy=0,yy=0;
-      for(const [x,y] of data) {
-        xx+=(x-center)**2;xy+=(x-center)*(y-intercept);yy+=(y-intercept)**2;
-      }
-      if(!(xx>0 && yy>0)) continue;
-      tried++;
-      const slope=xy/xx,skill=xy*xy/(xx*yy)*data.length/train.length;
-      if(!best || skill>best.skill) best={field,method,index,hold,slope,center,intercept,friction,
-        skill,fit:data.length,error:Math.sqrt(Math.max(0,yy-slope*xy)/data.length)};
+// Center products using the fit period only. A conjunction can work even
+// when neither observation predicts a return on its own.
+function terms(rows) {
+  const fields=[...new Set(rows.flatMap(r=>Object.keys(r.values)))].sort()
+    .filter(k=>!market.includes(k) && k!=='marketRelativeBp').flatMap(key=>{
+      const xs=rows.map(r=>read(r,key)).filter(finite);
+      if(xs.length<.8*rows.length) return [];
+      const center=mean(xs),scale=Math.sqrt(mean(xs.map(x=>(x-center)**2)));
+      return scale>0 && finite(scale)?[{key,center,scale,n:xs.length}]:[];
+    }).sort((a,b)=>b.n-a.n).slice(0,12);
+  return fields.flatMap((a,i)=>[[a],...fields.slice(i).map(b=>[a,b])]);
+}
+const measurement=(r,term)=>term.reduce((x,f)=>x*((read(r,f.key)-f.center)/f.scale),1);
+
+function fit(rows,index,term,fields,early=false) {
+  const data=[];
+  for(const r of rows) {
+    const q=quote(r.horizons[index]),x=measurement(r,term);
+    if(!finite(x) || !complete(r.values,fields) || !finite(early?q.before:q.remaining)) continue;
+    const features=vector(r.values,fields);
+    data.push({features,x:x||0,target:(early?q.before:q.remaining)||0,cost:priced(q)?q.remaining-q.stress:undefined});
+  }
+  if(data.length<.8*rows.length || data.length<10) return;
+  const costs=data.map(d=>d.cost).filter(finite);
+  if(!early && costs.length<.5*rows.length) return;
+  const base=ridge(data);
+  const full=ridge(data.map(d=>({...d,features:[...d.features,d.x]})));
+  const error=Math.sqrt(mean(data.map(d=>(d.target-predictDeterministicRidge(full,[...d.features,d.x]))**2)));
+  const baseError=Math.sqrt(mean(data.map(d=>(d.target-predictDeterministicRidge(base,d.features))**2)));
+  return {base,full,error,baseError,index,term,fields,friction:early?0:mean(costs)};
+}
+
+function forecast(model,r,binary,current) {
+  const {values}=r;
+  const x=measurement(r,model.term);
+  if(!finite(x) || !complete(values,model.fields)) return;
+  const features=vector(values,model.fields);
+  const price=predictDeterministicRidge(model.base,features);
+  const estimate=predictDeterministicRidge(model.full,[...features,x||0]);
+  const sideOf=y=>binary?(y<0?'no':'yes'):'buy';
+  const side=sideOf(estimate),control=sideOf(price);
+  const hurdle=s=>current?current(s):values.stressHurdleBp;
+  const cost=s=>Math.max(model.friction,hurdle(s));
+  const surplus=direction(side)*estimate-cost(side)-model.error;
+  return {estimate,price,side,control,hurdle:hurdle(side),surplus,
+    trade:surplus>0,benchmark:direction(control)*price>cost(control)+model.baseError};
+}
+
+// The price-only alternative can abstain, buy or choose the opposite side.
+// Count cash in all three paired comparisons. No credit for missing depth.
+function evaluate(model,rows,binary) {
+  let error=0,flat=0,baseline=0,scored=0,qualified=0,missing=0;
+  let cash=0,delay=0,increment=0;
+  for(const r of rows) {
+    const f=forecast(model,r,binary);
+    if(!f || !finite(f.surplus)) continue;
+    const h=r.horizons[model.index],q=quote(h),trade=h.sides[f.side],control=h.sides[f.control];
+    if(finite(q.remaining)) {
+      scored++;error+=(f.estimate-q.remaining)**2;flat+=q.remaining**2;baseline+=(f.price-q.remaining)**2;
+    }
+    if((f.trade && (!priced(trade) || (trade.waitMissing??!!r.missing) || !finite(trade.wait))) ||
+        (f.benchmark && !priced(control))) {missing++;continue;}
+    if(f.trade) {
+      qualified++;cash+=trade.stress;
+      delay+=trade.net-trade.wait;
+      increment+=trade.stress;
+    }
+    if(f.benchmark) increment-=control.stress;
+  }
+  const score=Math.min(cash,delay,increment)/rows.length;
+  const status=missing?'Missing executable prices':scored<.8*rows.length?'Insufficient coverage':
+    !(error<flat && error<baseline)?'No gain over market prices':qualified<3?'Too few opportunities':
+    !(score>0)?'Failed cost, delay or market test':'Passed';
+  return {status,score,scored,qualified,missing,cash:cash/rows.length,delay:delay/rows.length,
+    increment:increment/rows.length,improvement:baseline?1-error/baseline:null};
+}
+
+// Run the clock backwards as a diagnostic only. Can the observation
+// predict the move up to the first book? Decide that question on earlier
+// windows, then compare the same direction with later executable exits.
+function arrival(model,rows,binary) {
+  let loss=0,baseline=0,flat=0,scored=0;
+  const exits=rows[0].horizons.map(({hold})=>({hold,n:0,net:0}));
+  for(const r of rows) {
+    const f=forecast(model,r,binary);
+    const first=quote(r.horizons[0]).before;
+    if(!f || !finite(first)) continue;
+    loss+=(first-f.estimate)**2;baseline+=(first-f.price)**2;flat+=first**2;scored++;
+    if(!binary && f.estimate<=0 || Math.abs(f.estimate)<=model.error) continue;
+    for(const [i,h] of r.horizons.entries()) {
+      const q=h.sides[f.side];
+      if(priced(q)) {exits[i].n++;exits[i].net+=q.stress;}
     }
   }
-  return {best,tried};
+  const gain=scored>=.8*rows.length && flat>0 && baseline>0?1-loss/Math.min(flat,baseline):null;
+  return {gain,scored,exits};
 }
 
-function predict(model,values) {
-  const x=feature(values,model.field,model.method);
-  if(Number.isFinite(x)) return model.intercept+model.slope*(x-model.center);
+function timingStudy(terms,train,select,reserve,fields,binary,signal) {
+  let best;
+  for(const term of terms) {
+    const model=fit(train,0,term,fields,true);
+    if(!model) continue;
+    const {gain}=arrival(model,select,binary);
+    if(gain>(best?.gain??0)) best={gain,model};
+  }
+  if(!best) return {status:'No early advantage'};
+  const {gain,model}=best;
+  const held=arrival(model,reserve,binary);
+  const current=forecast(model,signal,binary);
+  const status=!(held.gain>0)?'Early response failed later':
+    held.exits.some(x=>x.n<3)?'Early response, sparse exits':
+    held.exits.every(x=>x.net<=0)?'Early response, no profitable exit':'Early response, check later edge';
+  return {field:model.term.map(t=>t.key).join(' × '),gain,held,estimate:current?.estimate??null,status};
 }
 
-// Select once on an earlier prefix. A failed winner cannot be replaced
-// using the same reserved outcomes. All controls, including missed fills,
-// enter the economic comparison. Only future decisions count as returns.
+/** Freeze a research proposal. Prices and profits are basis points of one
+ * simulated lot's budget. Only a later book can supply an execution. */
 export function edgeStudy(history,signal,target,prior) {
-  const {feed,received}=signal,{exits,binary}=target;
-  const rows=history.filter(r=>r.feed===feed && r.received<received &&
-    r.horizons?.length===exits.length && r.horizons.every((h,i)=>h.hold===exits[i]))
-    .sort((a,b)=>a.received-b.received);
-  const count=rows.length,cut=Math.floor(count*2/3);
-  if(count<12) return {count,reason:diagnosis(rows),status:'Collecting observations'};
-  const later=rows.slice(cut);
-  const train=rows.slice(0,cut).filter(r=>r.received+exits.at(-1)+7500<later[0].received);
-  const reason=diagnosis(train);
-  const {best,tried}=fit(train,exits,reason);
-  const result={count,reason,tried,status:'No stable sensitivity'};
-  if(!best) return result;
-  let error=0,flat=0,scored=0;
-  const returns=[];
-  for(const r of later) {
-    const estimate=predict(best,r.values),h=r.horizons[best.index];
-    if(!Number.isFinite(estimate)) continue;
-    const mark=gross(quote(h));
-    if(mark!==null) {
-      scored++;error+=(estimate-mark)**2;flat+=mark**2;
-    }
-    const side=binary?(estimate<0?'no':'yes'):'buy';
-    const cost=Math.max(best.friction,r.values.stressHurdleBp??0);
-    if(direction(side)*estimate>cost+best.error) returns.push(h.sides[side]);
+  const {binary,exits}=target;
+  const rows=sample(history,signal,exits),count=rows.length;
+  const n=Math.floor(count/4),train=rows.slice(0,count-2*n);
+  const result={version:6,count,reason:diagnosis(train),tried:0,status:'Collecting observations'};
+  if(count<minimum) return result;
+  const select=rows.slice(count-2*n,count-n),reserve=rows.slice(-n);
+  const fields=market.filter(k=>train.every(r=>finite(r.values[k])));
+  if(!fields.includes('stressHurdleBp')) return {...result,status:'Awaiting comparable spreads'};
+  const candidates=terms(train);
+  result.arrival=timingStudy(candidates,train,select,reserve,fields,binary,signal);
+  let best;
+  for(const term of candidates) for(const index of exits.keys()) {
+    const model=fit(train,index,term,fields);
+    if(!model) continue;
+    result.tried++;
+    const dev=evaluate(model,select,binary);
+    const rank=[Number(dev.status==='Passed'),Number(!dev.missing && dev.qualified>=3),
+      dev.score,dev.improvement??-Infinity];
+    const difference=best && rank.findIndex((value,i)=>value!==best.rank[i]);
+    if(best && (difference<0 || rank[difference]<best.rank[difference])) continue;
+    best={model,dev,rank};
   }
-  const estimate=predict(best,signal.values);
-  const side=binary?(estimate<0?'no':'yes'):'buy';
-  const q=prior.sides[side];
-  const capital=binary?unit:q.ask+target.tolerance+q.entryFee;
-  const hurdle=10000*(q.ask-q.bid+2*(q.entryFee+q.exitFee))/capital;
-  const cushion=Math.max(best.friction,hurdle)+best.error;
-  const score=returns.length?Math.min(mean(returns.map(x=>x.stress)),mean(returns.map(x=>x.net-x.wait))):null;
-  const surplus=Number.isFinite(estimate)?direction(side)*estimate-cushion:null;
-  const status=scored<4 || scored<.8*later.length || !(error<flat)?'No gain over unchanged price':
-    returns.length<3?'Too few opportunities':returns.some(r=>!priced(r))?'Missing executable prices':
-    !(score>0)?'Failed cost or delay test':!(surplus>0)?'No current surplus':'Test prospectively';
-  return {...result,...best,status,scored,qualified:returns.length,score,side,
-    improvement:flat?1-error/flat:null,estimate:estimate??null,hurdle,cushion,surplus};
+  if(!best) return {...result,status:'No comparable measurements'};
+  const {model,dev}=best;
+  const assessed=dev.status==='Passed'?evaluate(model,reserve,binary):null;
+  const current=forecast(model,signal,binary,side=>{
+    const q=prior.sides[side];
+    const capital=binary?unit:q.ask+target.tolerance+q.entryFee;
+    return 10000*(q.ask-q.bid+2*(q.entryFee+q.exitFee))/capital;
+  });
+  const status=!assessed?'Selection · '+dev.status:assessed.status!=='Passed'?'Reserved · '+assessed.status:
+    !current?'Missing measurement':!current.trade?'No current surplus':'Test prospectively';
+  return {...result,method:model.term.length===1?'Level':'Interaction',field:model.term.map(t=>t.key).join(' × '),
+    hold:exits[model.index],fit:train.length,split:select[0].received,reserved:reserve[0].received,
+    model,dev,assessed,...current,status};
 }
