@@ -4,6 +4,7 @@
   "type": "module",
   "exports": {
     ".": "./src/engine.mjs",
+    "./information": "./src/information.mjs",
     "./experiment": "./src/experiment.mjs",
     "./economic-research": "./src/economic-research.mjs",
     "./source-research": "./src/source-research.mjs",
