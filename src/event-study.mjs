@@ -94,21 +94,27 @@ export function discover(history,feed) {
 export function plan(signal,target,prior,history) {
   const {received,feed,asset}=signal;
   if(!Number.isSafeInteger(received) || !(signal.event<=received && prior.at<received &&
-    (asset==='stocks' || prior.at<signal.event) &&
+    (signal.release?signal.observed>=signal.event && prior.sent>=signal.observed &&
+      prior.sent<=prior.at && received<signal.expiry && !signal.baseline:asset==='stocks' || prior.at<signal.event) &&
     prior.at>=prior.time && received-prior.time<15000 && target.rule===prior.rule &&
     target.asset===asset && (!target.close || received+45000<target.close))) return;
-  const rule=discover(history,feed);
+  const exits=target.exits;
+  if(exits && (!Array.isArray(exits) || exits[0]!==32000 || exits.length!==3 ||
+    exits.some((t,i)=>!Number.isSafeInteger(t)||t>3600000||(i && t-exits[i-1]<10000)) ||
+    (target.close && received+exits.at(-1)+7500>=target.close))) return;
+  const rule=exits?chooseExit(history,feed,exits):discover(history,feed);
   const side=rule && match(rule,signal)?rule.side:null;
   const limits=Object.fromEntries(Object.entries(prior.sides).map(([name,b])=>
     [name,b.ask+target.tolerance]));
   if(!Object.keys(limits).length) return;
   const id=digest([asset,target.rule,feed,signal.accession??signal.evidence.q.stamp]);
-  return {version:1,id,signal,target,prior,rule,side,limits};
+  return {version:exits?2:1,id,signal,target,prior,rule,side,limits};
 }
 
 export const stages=[500,12000,32000];
+export const schedule=p=>p.version===1?stages:[500,12000,...p.target.exits];
 export function admissible(p,book,index) {
-  const start=p.signal.received+stages[index];
+  const start=p.signal.received+schedule(p)[index];
   return !!book && book.rule===p.target.rule && book.sent>=start && book.at>=book.sent &&
     book.at<=start+7500 && book.time>=start && book.time<=book.at &&
     (!p.target.close || book.at<p.target.close);
@@ -135,13 +141,30 @@ function compare(p,books,name) {
 }
 
 export function settle(p,captures) {
-  if(p.version!==1 || captures.length!==3) throw Error('Invalid event sequence');
+  if(![1,2].includes(p.version) || captures.length!==schedule(p).length) throw Error('Invalid event sequence');
   const books=captures.map((b,i)=>admissible(p,b,i)?b:null);
   const {feed,asset,values,event,received}=p.signal;
-  const sides=Object.fromEntries(Object.keys(p.limits).map(name=>[name,compare(p,books,name)]));
+  const results=exit=>Object.fromEntries(Object.keys(p.limits).map(name=>[name,compare(p,[books[0],books[1],exit],name)]));
+  const horizons=p.version===2?p.target.exits.map((hold,i)=>({hold,sides:results(books[i+2])})):null;
+  const hold=p.rule?.hold??32000;
+  const sides=horizons?horizons.find(x=>x.hold===hold).sides:results(books[2]);
   return {id:p.id,asset,feed,values,received,sourceLag:received-event,symbol:p.target.symbol,
     missing:books.filter(x=>!x).length,entryLag:books[0]?books[0].at-received:null,
-    side:p.side,sides};
+    side:p.side,sides,...(horizons && {horizons,hold,...(p.signal.release && {accession:p.signal.accession}),observed:p.signal.observed??received,decision:p.rule})};
+}
+
+// Each candidate sees the same arrivals and entry books at all deadlines.
+// An incomplete exit still counts against that deadline. Historical one-exit
+// records can be replayed but cannot enter this comparison.
+export function chooseExit(history,feed,exits) {
+  const rows=history.filter(r=>r.feed===feed && r.horizons?.length===exits.length &&
+    r.horizons.every((h,i)=>h.hold===exits[i]));
+  let best=null;
+  for(const [index,hold] of exits.entries()) {
+    const trial=discover(rows.map(r=>({...r,sides:r.horizons[index].sides})),feed);
+    if(trial && (!best || trial.score>best.score)) best={...trial,hold};
+  }
+  return best;
 }
 
 export function summarize(rows) {

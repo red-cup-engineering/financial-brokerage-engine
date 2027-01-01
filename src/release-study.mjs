@@ -1,0 +1,82 @@
+import {digest} from './experiment.mjs';
+import {summarize} from './event-study.mjs';
+import {pairedEvidence} from './validation.mjs';
+export {readRelease,releases,releaseOrigins} from '@red-cup-engineering/economic-engine/statistical-catalog';
+
+const day=86400000;
+const mean=xs=>xs.reduce((sum,x)=>sum+x,0)/xs.length;
+
+// A refresh of the same edition never resets its clock. A revision requires
+// changed measurements for the same period, not a changing HTML wrapper.
+export function revision(previous,source,row,recent=[]) {
+  const fingerprint=digest([row.key,row.values]);
+  if(previous && (row.event<previous.event || row.observed<previous.observed ||
+     previous.fingerprint===fingerprint)) return previous;
+  const revised=previous?.key===row.key;
+  const late=!source.grid && (!previous || row.observed-previous.observed>day);
+  const expiry=(source.grid?row.event:row.observed)+source.ttl;
+  const accession=digest([row.asset,row.key,fingerprint]);
+  const values={...row.values};
+  // Signed empirical ranks against distinct earlier periods. A revision
+  // replaces its period in later comparisons and never predicts itself.
+  const past=new Map(recent.filter(x=>x.event<row.event).map(x=>[x.key,x.raw]));
+  if(past.size>=8) for(const [field,n] of Object.entries(row.values)) {
+    const sample=[...past.values()].map(r=>r[field]).filter(Number.isFinite);
+    if(sample.length>=8) values['rank_'+field]=mean(sample.map(v=>Math.sign(n-v)));
+  }
+  if(revised) for(const [field,n] of Object.entries(row.values)) {
+    if(Number.isFinite(previous.raw[field])) values['revision_'+field]=n-previous.raw[field];
+  }
+  return {...row,raw:row.values,values,fingerprint,accession,expiry,release:true,
+    baseline:late,revision:revised,count:(previous?.count??0)+1};
+}
+
+export const exitsFor=asset=>['BTC','ETH'].includes(asset)?[32000,60000,120000]:
+  ['NewYork','Texas'].includes(asset)?[32000,90000,210000]:[32000,300000,1800000];
+
+// Only predictions made before entry are evidence for a source. Time
+// blocks group repeated events. They cannot certify a searched strategy.
+// Keep daily forward payoffs beyond the learner's 192-event memory.
+// One busy afternoon must never count as independent days of replication.
+export function accumulate(days,row) {
+  if(!row.side || !row.horizons) return days;
+  const key=JSON.stringify([row.feed,row.hold]);
+  const date=Math.floor(row.received/day);
+  const list=days[key]??[];
+  const same=list.at(-1)?.date===date;
+  const last=same?list.at(-1):{date,n:0,net:0,stress:0,lead:0,unpriced:0};
+  const r=row.sides[row.side];
+  const next={date,n:last.n+1,net:last.net+r.net,stress:last.stress+r.stress,
+    lead:last.lead+r.net-r.wait,unpriced:last.unpriced+Number(r.filled && !!r.reason)};
+  return {...days,[key]:[...(same?list.slice(0,-1):list),next].slice(-64)};
+}
+
+function evidence(dates) {
+  const result={days:dates.length,observations:dates.reduce((n,d)=>n+d.n,0),
+    dailyNet:dates.length?mean(dates.map(d=>d.net/d.n)):null,status:'Collecting later dates'};
+  if(dates.length<16) return result;
+  const lower=f=>pairedEvidence(dates.map(d=>d[f]/d.n),4).bootstrap.lower;
+  const stressed=lower('stress'),lead=lower('lead');
+  return {...result,stressed,lead,status:Math.min(stressed,lead)>0 && !dates.some(d=>d.unpriced)?
+    'Positive screen, needs replication':'No demonstrated advantage'};
+}
+
+export function comparisons(rows,days=rows.reduce(accumulate,{})) {
+  const groups=new Map();
+  for(const row of rows) for(const h of row.horizons??[]) {
+    const key=JSON.stringify([row.feed,h.hold]);
+    const g=groups.get(key)??{feed:row.feed,hold:h.hold,control:[],selected:[],paired:[]};
+    g.control.push(h.sides.buy??h.sides.yes);
+    if(row.side) {
+      g.paired.push(h.sides[row.side].net-row.horizons[0].sides[row.side].net);
+      if(row.hold===h.hold) g.selected.push(row);
+    }
+    groups.set(key,g);
+  }
+  return [...groups.values()].map(g=>{
+    const selected=g.selected.map(r=>r.sides[r.side]);
+    return {feed:g.feed,hold:g.hold,baseline:summarize(g.control),
+      forward:summarize(selected),paired:g.paired.length,overShortest:g.paired.length?mean(g.paired):null,
+      ...evidence(days[JSON.stringify([g.feed,g.hold])]??[])};
+  });
+}
