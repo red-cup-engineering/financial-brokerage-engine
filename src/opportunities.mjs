@@ -1,3 +1,4 @@
+import {diagnosis} from './edge.mjs';
 import {digest,unit} from './experiment.mjs';
 import {pairedEvidence} from './validation.mjs';
 import {allocate} from './allocation.mjs';
@@ -109,14 +110,14 @@ export function budget(logs) {
 // Use the first full price interval that starts after each receipt. One
 // interval contributes at most once per instrument and release series.
 // These are proposals only. The future depth experiment scores them.
-export function responses(observations,blocks) {
+export function responses(observations,blocks,cutoff=Infinity) {
   const receipts=observations.slice(-32).sort((a,b)=>a.observed-b.observed);
   if(receipts.length<8) return new Map();
   // Ignore intervals without a prior eligible measurement before
   // materializing a cross section. Match equities on exact bar boundaries.
   const frames=new Map();
   for(const block of blocks) for(const [key,end,delay,bps] of block.rows) {
-    if(end-delay<receipts[0].observed || !receipts.some(r=>r.observed<=end-delay && r.expiry>end-delay)) continue;
+    if(end>=cutoff || end-delay<receipts[0].observed || !receipts.some(r=>r.observed<=end-delay && r.expiry>end-delay)) continue;
     const bin=delay===300000?end:Math.round(end/60000)*60000;
     const frame=frames.get(bin)??new Map();
     frame.set(key,{start:end-delay,end,bps});
@@ -192,13 +193,16 @@ export function shortlist(source,candidates,history,number,slots=2,signals=new M
     const support=(hit?2:0)+(response?.strength??0)*12;
     const mechanism=transmission(source,candidate,terms,hit);
     const record=track(prior.get(key)??[],Math.max(1,prior.size),days[JSON.stringify(['exposure',source.feed,key])]);
+    const reason=diagnosis(prior.get(key)??[]);
     const failed=record.trials>=10 && !record.gain;
     const priority=record.gain>0?1000+record.gain:failed?-record.trials:
       support+Number(record.trials>0)/4-record.miss/(record.trials+1);
-    const link={key,sector,subject,terms,response,mechanism,witness:candidate.place?.source??hit?.source,
+    const link={key,sector,subject,terms,response,mechanism,reason,
+      exposure:candidate.place?.code?candidate.place:undefined,witness:candidate.place?.source??hit?.source,
       excerpt:candidate.place?.excerpt??hit?.text.slice(0,240),
       tested:record.trials,chosen:record.chosen,net:record.net,score:record.gain};
-    return {candidate,link,priority:priority+(mechanism?10:0),tie:digest([source.feed,epoch,key])};
+    const penalty=reason==='Unreliable depth'?8:reason==='No repricing'?5:reason==='Costs dominate'?2:0;
+    return {candidate,link,priority:priority+(mechanism?10:0)-penalty,tie:digest([source.feed,epoch,key])};
   }).filter(r=>r.link.mechanism || r.link.response);
   for(const r of ranked) if(r.priority>=0 && !r.link.score) {
     // Weight a rare shared term above generic words such as "price".
@@ -231,7 +235,7 @@ export function shortlist(source,candidates,history,number,slots=2,signals=new M
 
 // Market expectations are prices in the traded unit. Never subtract a
 // probability or share price from a physical measurement.
-export function priceSignal(row,target,prior,received) {
+export function priceSignal(row,target,prior,received,before,link) {
   const q=prior.sides.yes??prior.sides.buy;
   const mid=(q.ask+q.bid)/2;
   const values={...row.values,spreadBp:10000*(q.ask-q.bid)/mid,
@@ -240,5 +244,31 @@ export function priceSignal(row,target,prior,received) {
     values.impliedYes=mid/unit;
     values.breakEvenYes=(q.ask+q.entryFee)/unit;
   } else if(target.previous>0) values.sinceCloseBp=10000*(mid/target.previous-1);
-  return {...row,values,received};
+  values.ageSeconds=(received-row.event)/1000;
+  values.stressHurdleBp=10000*(q.ask-q.bid+2*(q.entryFee+q.exitFee))/(target.binary?unit:mid);
+  const old=before?.sides.yes??before?.sides.buy;
+  const valid=old && before.rule===prior.rule && before.at<row.observed &&
+    before.time<=before.at && row.observed-before.time<300000;
+  if(valid) values.repricedBp=10000*(mid-(old.bid+old.ask)/2)/(target.binary?unit:mid);
+  const effect=translation(link?.exposure,row);
+  if(effect) Object.assign(values,effect);
+  const response=link?.response;
+  if(response && response.through<row.observed && Number.isFinite(values[response.field]))
+    values.marketRelativeBp=response.intercept+response.slope*(values[response.field]-response.center);
+  return {...row,values,received,...(valid && {before})};
+}
+
+// Mechanical change in USD at unchanged local activity. Revenue and
+// expense effects have different denominators and cannot be added.
+export function translation(exposure,row) {
+  if(!exposure || exposure.code!==row.code || !(row.raw?.perUSD>0)) return;
+  const previous=row.expectations?.estimates.find(x=>x.field==='perUSD' && x.method==='last');
+  if(!(previous?.expected>0)) return;
+  const translationBp=10000*(previous.expected/row.raw.perUSD-1);
+  const values={translationBp};
+  for(const k of ['revenue','cost']) if(Number.isFinite(exposure[k])) {
+    values[k+'GrossBp']=translationBp*exposure[k];
+    if(Number.isFinite(exposure.hedged)) values[k+'ScenarioBp']=values[k+'GrossBp']*(1-exposure.hedged);
+  }
+  return values;
 }

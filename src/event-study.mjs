@@ -1,3 +1,5 @@
+import {edgeStudy} from './edge.mjs';
+export {edgeStudy};
 import {digest,unit} from './experiment.mjs';
 import {measureHitRateAndExpectancy} from '@red-cup-engineering/transaction-cost-replay-service';
 import {pairedEvidence} from './validation.mjs';
@@ -104,15 +106,22 @@ export function plan(signal,target,prior,history) {
     (target.close && received+exits.at(-1)+7500>=target.close))) return;
   const link=target.link;
   const sample=link?history.filter(r=>r.link?.key===link.key):history;
-  const fitted=exits?chooseExit(sample,feed,exits):discover(history,feed);
-  // A negative training score is evidence to collect controls only.
-  const rule=link?.protocol===4 && !(fitted?.score>0)?null:fitted;
-  const side=rule && match(rule,signal)?rule.side:null;
+  let edge,rule,side;
+  if(target.study===5) {
+    edge=edgeStudy(sample,signal,target,prior);
+    rule=edge.status==='Test prospectively'?edge:null;
+    side=rule?.side??null;
+  } else {
+    // Reproduce previously sealed experiments with their original rule.
+    const fitted=exits?chooseExit(sample,feed,exits):discover(history,feed);
+    rule=link?.protocol===4 && !(fitted?.score>0)?null:fitted;
+    side=rule && match(rule,signal)?rule.side:null;
+  }
   const limits=Object.fromEntries(Object.entries(prior.sides).map(([name,b])=>
     [name,b.ask+target.tolerance]));
   if(!Object.keys(limits).length) return;
   const id=digest([asset,target.rule,feed,signal.accession??signal.evidence.q.stamp]);
-  return {version:exits?(link?3:2):1,id,signal,target,prior,rule,side,limits};
+  return {version:exits?(link?3:2):1,id,signal,target,prior,rule,side,limits,...(edge && {edge})};
 }
 
 export const stages=[500,12000,32000];
@@ -182,7 +191,7 @@ export function settle(p,captures) {
   const sides=horizons?horizons.find(x=>x.hold===hold).sides:results(2);
   return {id:p.id,asset,feed,values,received,sourceLag:received-event,symbol:p.target.symbol,
     missing:books.filter(x=>!x).length,entryLag:books[0]?books[0].at-received:null,
-    ...(checked && {link:p.target.link}),side:p.side,sides,...(horizons && {horizons,hold,...((p.signal.release || checked) && {accession:p.signal.accession}),observed:p.signal.observed??received,decision:p.rule})};
+    ...(checked && {link:p.target.link}),...(p.edge && {edge:p.edge}),side:p.side,sides,...(horizons && {horizons,hold,...((p.signal.release || checked) && {accession:p.signal.accession}),observed:p.signal.observed??received,decision:p.rule})};
 }
 
 // Each candidate sees the same arrivals and entry books at all deadlines.

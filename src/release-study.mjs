@@ -1,7 +1,7 @@
 import {digest} from './experiment.mjs';
 import {summarize} from './event-study.mjs';
 import {pairedEvidence} from './validation.mjs';
-export {fxOrigin,currencyCatalog,currencyExposures,currencyPanel,aviation,stations,operatingText,premises,readings,registryURL,observationsURL} from '@red-cup-engineering/economic-engine/statistical-catalog';
+export {priceTopics,priceFiles,priceItems,priceReadings,priceOrigin,forecastOffice,hourlyForecast,priorForecast,weatherOrigin,fxOrigin,currencyCatalog,currencyExposures,currencyPanel,aviation,stations,operatingText,premises,readings,registryURL,observationsURL} from '@red-cup-engineering/economic-engine/statistical-catalog';
 export {readRelease,releases,releaseOrigins} from '@red-cup-engineering/economic-engine/statistical-catalog';
 
 const day=86400000;
@@ -13,6 +13,8 @@ const mean=xs=>xs.reduce((sum,x)=>sum+x,0)/xs.length;
 export function releaseDeadline(source,row) {
   if(source.grid) return Math.min(row.expiry,row.event+300000);
   if(source.station) return Math.min(row.expiry,row.event+720000);
+  if(source.item) return Math.min(row.expiry,(row.checkedSince??row.observed-900000)+900000,
+    row.observed+900000-(row.cacheAgeMs??900000));
   if(source.currency) return Math.min(row.expiry,row.observed+900000-(row.cacheAgeMs??900000));
   return row.expiry;
 }
@@ -24,7 +26,7 @@ export function revision(previous,source,row,recent=[],season=[]) {
   if(previous && (row.event<previous.event || row.observed<previous.observed ||
      previous.fingerprint===fingerprint)) return previous;
   const revised=previous?.key===row.key;
-  const late=!source.grid && (!previous || row.observed-previous.observed>(source.currency?5:1)*day);
+  const late=!source.grid && (!previous || row.observed-previous.observed>(source.item?45:source.currency?5:1)*day);
   const expiry=(source.grid?row.event:row.observed)+source.ttl;
   const accession=digest([row.asset,row.key,fingerprint]);
   const values={...row.values};
@@ -69,6 +71,9 @@ export function expect(source,row,recent,season=[]) {
       Number.isFinite(r.raw[field])).map(r=>[r.key,r])).values()];
     if(same.length) add('seasonal',field,mean(same.map(r=>r.raw[field])),same);
   }
+  const f=row.forecast;
+  if(source.station && f && f.issued<=f.observed && f.observed<f.start && f.start<=row.event && row.event<f.end)
+    add('office','temperatureC',f.c,[f]);
   const vintage=recent.findLast(r=>earlier(r) && r.observed<row.event && r.forecasts?.some(([t])=>t===row.event));
   if(vintage) add('forecast','megawatts',vintage.forecasts.find(([t])=>t===row.event)[1],[vintage]);
   return {estimates,surprises};
