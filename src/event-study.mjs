@@ -1,4 +1,4 @@
-import {edgeStudy} from './edge.mjs';
+import {edgeStudy,sourceField} from './edge.mjs';
 export {edgeStudy};
 import {digest,unit} from './experiment.mjs';
 import {measureHitRateAndExpectancy} from '@red-cup-engineering/transaction-cost-replay-service';
@@ -70,6 +70,86 @@ export function observe(cache,q) {
   const threshold=Math.max(.08,scores[Math.floor(scores.length*.75)]??0);
   if(Math.abs(values.depletion)<threshold && Math.abs(values.jump)<.35 && Math.abs(values.pressure)<.85) return;
   return {asset,feed,event:q.event,received,values,threshold,evidence:{start,p,q,peers,depth}};
+}
+
+// Decide which fast observations deserve scarce book captures. Historical
+// best-side, best-exit returns are an upper bound for acquisition ONLY.
+// They never set a side, estimate a profit or enter a forecast as a field.
+function opportunity(row) {
+  const results=row.horizons.flatMap(h=>Object.values(h.sides));
+  const measured=results.filter(q=>q.filled && !q.reason && Number.isFinite(q.stress));
+  return measured.length?Math.max(...measured.map(q=>q.stress)):null;
+}
+
+function focus(history,feed) {
+  const rows=history.filter(r=>r.feed===feed && r.horizons).slice(-48)
+    .map(r=>({values:r.values,net:opportunity(r)})).filter(r=>r.net!=null);
+  const opportunities=rows.filter(r=>r.net>0).length;
+  const result={count:rows.length,opportunities};
+  if(rows.length<12 || opportunities*4>=rows.length) return result;
+  const cut=Math.floor(rows.length*2/3),fit=rows.slice(0,cut),later=rows.slice(cut);
+  // Use a field only if its largest changes found better books in both
+  // periods. Otherwise rotate through unexpected changes in any field.
+  let best;
+  const fields=[...new Set(fit.flatMap(r=>Object.keys(r.values)))].sort();
+  for(const field of fields) {
+    if(!sourceField(field)) continue;
+    const data=fit.filter(r=>Number.isFinite(r.values[field]));
+    if(data.length<8) continue;
+    const median=xs=>xs.slice().sort((a,b)=>a-b)[Math.floor(xs.length/2)];
+    const center=median(data.map(r=>r.values[field]));
+    const cutoff=median(data.map(r=>Math.abs(r.values[field]-center)));
+    const large=r=>Math.abs(r.values[field]-center)>cutoff;
+    const lift=sample=>{
+      const a=sample.filter(large),b=sample.filter(r=>!large(r));
+      return a.length>=2 && b.length>=2?mean(a.map(r=>r.net))-mean(b.map(r=>r.net)):0;
+    };
+    const gain=lift(data);
+    if(gain>0 && (!best || gain>best.gain)) best={field,gain,check:()=>lift(later.filter(r=>Number.isFinite(r.values[field])))};
+  }
+  const repeat=best?.check();
+  return {...result,scarce:true,...(repeat>0 && {field:best.field,lift:repeat})};
+}
+
+// Keep a background sample even while the destination book is busy.
+// Freeze one background per free slot, never include its trigger, and
+// use the same slot clock across publishers. A restart warms up anew.
+export function captureSelector() {
+  const background=new Map(),policies=new Map();
+  let slot,opened;
+  return (signal,history,sequence,busy)=>{
+    const {feed,values,received}=signal;
+    const rows=background.get(feed)??[];
+    while(rows.length && rows[0].received<received-300000) rows.shift();
+    if(slot!==sequence) {slot=sequence;opened=undefined;policies.clear();}
+    if(!busy && opened==null) opened=received;
+    let policy=policies.get(feed);
+    if(!busy && !policy) {
+      const evidence=focus(history,feed),limits=[];
+      const fields=[...new Set(rows.flatMap(r=>Object.keys(r.values)))].filter(sourceField).sort();
+      if(evidence.scarce && sequence%4!==0) for(const field of fields) {
+        if(evidence.field && field!==evidence.field) continue;
+        const data=rows.map(r=>r.values[field]).filter(Number.isFinite).sort((a,b)=>a-b);
+        if(data.length<32) continue;
+        const center=data[Math.floor(data.length/2)]||0;
+        const distances=data.map(v=>Math.abs(v-center)).sort((a,b)=>a-b);
+        const threshold=distances[Math.floor(data.length*.975)];
+        limits.push({field,center,threshold,n:data.length});
+      }
+      policy={version:1,sequence,...evidence,limits,opened,skipped:0};
+      policies.set(feed,policy);
+    }
+    if(!rows.length || received-rows.at(-1).received>=250) {
+      rows.push({received,values});
+      if(rows.length>256) rows.shift();
+      background.set(feed,rows);
+    }
+    if(busy) return;
+    const pulse=policy.limits.find(({field,center,threshold})=>Math.abs(values[field]-center)>threshold);
+    const mode=!policy.limits.length?'Control':pulse?'Unusual change':received-opened>=45000?'Timeout control':null;
+    if(!mode) {policy.skipped++;return;}
+    return {...signal,acquisition:{...policy,mode,trigger:pulse?.field??null}};
+  };
 }
 
 const bp=(value,base)=>10000*value/base;
@@ -223,7 +303,7 @@ export function settle(p,captures) {
   const hold=p.rule?.hold??(p.edge?.version===6?p.edge.hold:undefined)??32000;
   const sides=horizons?horizons.find(x=>x.hold===hold).sides:results(2);
   const timing=p.edge?.version===6?attribution(p,sides):null;
-  return {id:p.id,asset,feed,values,received,...(timing && {timing}),sourceLag:received-event,symbol:p.target.symbol,
+  return {id:p.id,asset,feed,values,received,...(p.signal.acquisition && {acquisition:p.signal.acquisition}),...(timing && {timing}),sourceLag:received-event,symbol:p.target.symbol,
     missing:books.filter(x=>!x).length,entryLag:books[0]?books[0].at-received:null,
     ...(checked && {link:p.target.link}),...(p.edge && {edge:p.edge}),side:p.side,sides,...(horizons && {horizons,hold,...((p.signal.release || checked) && {accession:p.signal.accession}),observed:p.signal.observed??received,decision:p.rule})};
 }

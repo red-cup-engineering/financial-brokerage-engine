@@ -23,6 +23,7 @@ export function diagnosis(history) {
 // Compare the future move available from the first entry book with what
 // the destination market already predicts. These fields are never news.
 const market=['impliedYes','breakEvenYes','sinceCloseBp','repricedBp','spreadBp','hurdleBp','stressHurdleBp','ageSeconds'];
+export const sourceField=key=>!market.includes(key) && key!=='marketRelativeBp';
 const finite=Number.isFinite;
 const complete=(v,fields)=>fields.every(k=>finite(v[k]));
 const vector=(v,fields)=>fields.map(k=>v[k]||0);
@@ -52,7 +53,7 @@ export function sample(history,signal,exits) {
 // when neither observation predicts a return on its own.
 function terms(rows) {
   const fields=[...new Set(rows.flatMap(r=>Object.keys(r.values)))].sort()
-    .filter(k=>!market.includes(k) && k!=='marketRelativeBp').flatMap(key=>{
+    .filter(sourceField).flatMap(key=>{
       const xs=rows.map(r=>read(r,key)).filter(finite);
       if(xs.length<.8*rows.length) return [];
       const center=mean(xs),scale=Math.sqrt(mean(xs.map(x=>(x-center)**2)));
