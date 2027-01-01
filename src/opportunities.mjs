@@ -110,15 +110,19 @@ export function budget(logs) {
 // interval contributes at most once per instrument and release series.
 // These are proposals only. The future depth experiment scores them.
 export function responses(observations,blocks) {
+  const receipts=observations.slice(-32).sort((a,b)=>a.observed-b.observed);
+  if(receipts.length<8) return new Map();
+  // Ignore intervals without a prior eligible measurement before
+  // materializing a cross section. Match equities on exact bar boundaries.
   const frames=new Map();
   for(const block of blocks) for(const [key,end,delay,bps] of block.rows) {
-    const bin=Math.round(end/60000);
+    if(end-delay<receipts[0].observed || !receipts.some(r=>r.observed<=end-delay && r.expiry>end-delay)) continue;
+    const bin=delay===300000?end:Math.round(end/60000)*60000;
     const frame=frames.get(bin)??new Map();
     frame.set(key,{start:end-delay,end,bps});
     frames.set(bin,frame);
   }
   const pairs=new Map(),seen=new Set();
-  const receipts=observations.slice().sort((a,b)=>a.observed-b.observed);
   for(const [,frame] of [...frames].sort(([a],[b])=>a-b)) {
     if(frame.size<4) continue;
     const market=[...frame.values()].map(q=>q.bps).sort((a,b)=>a-b)[Math.floor(frame.size/2)];
@@ -160,7 +164,8 @@ export function responses(observations,blocks) {
     const benchmark=test.reduce((s,r)=>s+(r.y-y)**2,0);
     const loss=test.reduce((s,r)=>s+(r.y-y-slope*(r.values[field]-x))**2,0);
     if(test.length>=3 && loss<benchmark) out.set(key,{field,corr,strength,n:n+test.length,
-      held:test.length,improvement:1-loss/benchmark,through:test.at(-1).at});
+      held:test.length,improvement:1-loss/benchmark,through:test.at(-1).at,
+      slope,center:x,intercept:y,residualBp:Math.sqrt(loss/test.length)});
   }
   return out;
 }
