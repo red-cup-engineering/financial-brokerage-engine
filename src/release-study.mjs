@@ -8,7 +8,7 @@ const mean=xs=>xs.reduce((sum,x)=>sum+x,0)/xs.length;
 
 // A refresh of the same edition never resets its clock. A revision requires
 // changed measurements for the same period, not a changing HTML wrapper.
-export function revision(previous,source,row,recent=[]) {
+export function revision(previous,source,row,recent=[],season=[]) {
   const fingerprint=digest([row.key,row.values]);
   if(previous && (row.event<previous.event || row.observed<previous.observed ||
      previous.fingerprint===fingerprint)) return previous;
@@ -17,6 +17,8 @@ export function revision(previous,source,row,recent=[]) {
   const expiry=(source.grid?row.event:row.observed)+source.ttl;
   const accession=digest([row.asset,row.key,fingerprint]);
   const values={...row.values};
+  const expectations=expect(source,row,recent,season);
+  Object.assign(values,expectations.surprises);
   // Signed empirical ranks against distinct earlier periods. A revision
   // replaces its period in later comparisons and never predicts itself.
   const past=new Map(recent.filter(x=>x.event<row.event).map(x=>[x.key,x.raw]));
@@ -27,8 +29,38 @@ export function revision(previous,source,row,recent=[]) {
   if(revised) for(const [field,n] of Object.entries(row.values)) {
     if(Number.isFinite(previous.raw[field])) values['revision_'+field]=n-previous.raw[field];
   }
-  return {...row,raw:row.values,values,fingerprint,accession,expiry,release:true,
+  return {...row,expectations,raw:row.values,values,fingerprint,accession,expiry,release:true,
     baseline:late,revision:revised,count:(previous?.count??0)+1};
+}
+
+// Forecast from earlier receipts only. Freeze the forecast vintage before
+// its delivery interval. Never use an updated forecast from the actual page.
+export function expect(source,row,recent,season=[]) {
+  const estimates=[],surprises={};
+  const earlier=r=>r.observed<row.observed && r.event<row.event && r.raw.years===row.values.years;
+  const past=[...new Map(recent.filter(earlier).map(r=>[r.key,r])).values()];
+  const add=(method,field,n,witnesses)=>{
+    if(!Number.isFinite(row.values[field]) || !Number.isFinite(n)) return;
+    const delta=row.values[field]-n;
+    surprises[method+'_'+field]=delta;
+    estimates.push({method,field,expected:n,delta,witnesses:witnesses.map(x=>x.source)});
+  };
+  const fields=source.grid?['ramp','megawatts']:Object.keys(row.values);
+  for(const field of fields) {
+    const training=past.filter(r=>Number.isFinite(r.raw[field])).slice(-12);
+    if(training.length) add('last',field,training.at(-1).raw[field],training.slice(-1));
+    if(training.length>=4) add('trend',field,mean(training.map(r=>r.raw[field])),training);
+    const seasonal=r=>source.grid?(row.event-r.event)%day===0:
+      ['Jobs','Inflation'].includes(source.asset)?
+        new Date(row.event).getUTCMonth()===new Date(r.event).getUTCMonth():
+        row.values.years===undefined && (row.event-r.event)%(7*day)===0;
+    const same=[...new Map(season.filter(r=>earlier(r) && seasonal(r) &&
+      Number.isFinite(r.raw[field])).map(r=>[r.key,r])).values()];
+    if(same.length) add('seasonal',field,mean(same.map(r=>r.raw[field])),same);
+  }
+  const vintage=recent.findLast(r=>earlier(r) && r.observed<row.event && r.forecasts?.some(([t])=>t===row.event));
+  if(vintage) add('forecast','megawatts',vintage.forecasts.find(([t])=>t===row.event)[1],[vintage]);
+  return {estimates,surprises};
 }
 
 export const exitsFor=asset=>['BTC','ETH'].includes(asset)?[32000,60000,120000]:

@@ -1,0 +1,151 @@
+import {digest,unit} from './experiment.mjs';
+import {allocate} from './allocation.mjs';
+
+const words=text=>new Set((text.toLowerCase().match(/[a-z]{3,}/gu)??[])
+  .map(w=>w.replace(/ies$/u,'y').replace(/([^as])s$/u,'$1')).filter(w=>!['the','and','for','with'].includes(w)));
+const average=xs=>xs.reduce((a,b)=>a+b,0)/xs.length;
+
+// This is a research budget, never an account weight. Score one prospective
+// payoff per observation and arm. Do not pick a profitable exit after the fact.
+export function track(rows) {
+  const chosen=rows.filter(r=>r.side);
+  const returns=chosen.map(r=>r.sides[r.side]);
+  const costs=rows.map(r=>r.sides[r.side??(r.sides.buy?'buy':'yes')]);
+  const net=returns.length?average(returns.map(x=>x.net)):null;
+  const stress=returns.length?average(returns.map(x=>x.stress)):null;
+  const lead=returns.length?average(returns.map(x=>x.net-x.wait)):null;
+  const miss=costs.filter(x=>!x.filled || x.reason).length;
+  const gain=chosen.length>=4 && !returns.some(x=>x.reason)?
+    Math.max(0,Math.min(stress,lead))*chosen.length/(rows.length+8):0;
+  return {trials:rows.length,chosen:chosen.length,net,stress,lead,miss,gain};
+}
+
+export function budget(logs) {
+  const sources=Object.entries(logs).map(([asset,log])=>({asset,...track(log.history.filter(r=>r.link))}));
+  const weights=sources.some(r=>r.gain>0)?
+    allocate(sources.map(r=>r.gain),sources.map(r=>1/Math.sqrt(1+r.chosen)),'public-release-research').weights:[];
+  // Two standing inquiries per arrival. Award one extra measurement to
+  // the strongest surviving source. Retain a challenger after failure.
+  const highest=Math.max(0,...sources.map((r,i)=>weights[i]??0));
+  return Object.fromEntries(sources.map((r,i)=>[r.asset,{...r,weight:weights[i]??0,
+    slots:highest>0 && weights[i]===highest?3:2}]));
+}
+
+// Look for market-adjusted responses without any text or industry match.
+// Use the first full price interval that starts after each receipt. One
+// interval contributes at most once per instrument and release series.
+// These are proposals only. The future depth experiment scores them.
+export function responses(observations,blocks) {
+  const frames=new Map();
+  for(const block of blocks) for(const [key,end,delay,bps] of block.rows) {
+    const bin=Math.round(end/60000);
+    const frame=frames.get(bin)??new Map();
+    frame.set(key,{start:end-delay,end,bps});
+    frames.set(bin,frame);
+  }
+  const pairs=new Map(),seen=new Set();
+  const receipts=observations.slice().sort((a,b)=>a.observed-b.observed);
+  for(const [,frame] of [...frames].sort(([a],[b])=>a-b)) {
+    if(frame.size<4) continue;
+    const market=[...frame.values()].map(q=>q.bps).sort((a,b)=>a-b)[Math.floor(frame.size/2)];
+    for(const [key,q] of frame) {
+      const event=receipts.findLast(r=>r.observed<=q.start && r.expiry>q.start);
+      if(!event || seen.has(key+'/'+event.accession)) continue;
+      seen.add(key+'/'+event.accession);
+      const series=pairs.get(key)??[];
+      series.push({values:event.values,y:q.bps-market,at:q.end});
+      pairs.set(key,series);
+    }
+  }
+  const out=new Map();
+  for(const [key,series] of pairs) {
+    if(series.length<6) continue;
+    const fields=new Set(series.flatMap(x=>Object.keys(x.values)));
+    for(const field of fields) {
+      const data=series.filter(x=>Number.isFinite(x.values[field]));
+      if(data.length<6 || data.filter(r=>r.y!==0).length<3) continue;
+      const x=average(data.map(r=>r.values[field])),y=average(data.map(r=>r.y));
+      let xx=0,xy=0,yy=0;
+      for(const r of data) {
+        const a=r.values[field]-x,b=r.y-y;
+        xx+=a*a;xy+=a*b;yy+=b*b;
+      }
+      if(!(xx>0 && yy>0)) continue;
+      const corr=xy/Math.sqrt(xx*yy);
+      const strength=Math.abs(corr)*data.length/(data.length+12);
+      if(strength>(out.get(key)?.strength??0)) out.set(key,{field,corr,strength,
+        n:data.length,through:data.at(-1).at});
+    }
+  }
+  return out;
+}
+
+export function shortlist(source,candidates,history,number,slots=2,signals=new Map()) {
+  const vocabulary=words(source.topic+' '+source.feed);
+  const prior=new Map();
+  for(const r of history) if(r.link && r.feed===source.feed) {
+    const set=prior.get(r.link.key)??[];
+    set.push(r);
+    prior.set(r.link.key,set);
+  }
+  const epoch=Math.floor((number-1)/10);
+  const frequencies=new Map();
+  const ranked=candidates.map(candidate=>{
+    const {key,sector,subject,passages=[]}=candidate;
+    const match=text=>[...words(text)].filter(w=>vocabulary.has(w));
+    const direct=match(candidate.cik?sector:subject+' '+sector);
+    const response=signals.get(candidate.rule);
+    const hits=passages.map(p=>({...p,terms:match(p.text)})).filter(p=>p.terms.length)
+      .sort((a,b)=>b.terms.length-a.terms.length);
+    const hit=hits[0],terms=[...new Set([...direct,...(hit?.terms??[])])];
+    for(const term of terms) frequencies.set(term,(frequencies.get(term)??0)+1);
+    const support=(hit?2:0)+(response?.strength??0)*12;
+    const record=track(prior.get(key)??[]);
+    const failed=record.trials>=10 && !record.gain;
+    const priority=record.gain>0?1000+record.gain:failed?-record.trials:
+      support+Number(record.trials>0)/4-record.miss/(record.trials+1);
+    const link={key,sector,subject,terms,response,witness:hit?.source,excerpt:hit?.text.slice(0,240),
+      tested:record.trials,chosen:record.chosen,net:record.net,score:record.gain};
+    return {candidate,link,priority,tie:digest([source.feed,epoch,key])};
+  });
+  for(const r of ranked) if(r.priority>=0 && !r.link.score) {
+    // Weight a rare shared term above generic words such as "price".
+    for(const term of r.link.terms)
+      r.priority+=Math.log1p(candidates.length/frequencies.get(term))/2;
+  }
+  const order=(a,b)=>b.priority-a.priority || a.tie.localeCompare(b.tie);
+  ranked.sort(order);
+  const result=[];
+  function pick(pool,method) {
+    for(const item of pool) {
+      if(result.some(r=>r.candidate.symbol===item.candidate.symbol || r.link.key===item.link.key)) continue;
+      result.push({candidate:item.candidate,link:{...item.link,method}});
+      break;
+    }
+  }
+  pick(ranked,ranked[0]?.link.score>0?'Forward winner':'Evidence search');
+  // A different sector can win even when no words match. Keep it in
+  // place long enough to estimate a response, then rotate by release.
+  const other=ranked.filter(r=>r.link.sector!==result[0]?.link.sector);
+  const pool=other.some(r=>r.link.key!==result[0]?.link.key)?other:[...ranked];
+  const measured=ranked.filter(r=>r.link.response && r.link.key!==result[0]?.link.key && r.priority>=0);
+  if(measured.length && number%3!==0)
+    pick(measured.sort((a,b)=>b.link.response.strength-a.link.response.strength),'Measured response');
+  else pick(pool.sort((a,b)=>a.tie.localeCompare(b.tie)),'Cross-sector test');
+  if(slots>2) pick(ranked,'Replication');
+  return {size:candidates.length,responses:signals.size,matches:ranked.filter(x=>x.link.terms.length).length,result};
+}
+
+// Market expectations are prices in the traded unit. Never subtract a
+// probability or share price from a physical measurement.
+export function priceSignal(row,target,prior,received) {
+  const q=prior.sides.yes??prior.sides.buy;
+  const mid=(q.ask+q.bid)/2;
+  const values={...row.values,spreadBp:10000*(q.ask-q.bid)/mid,
+    hurdleBp:10000*(q.ask-q.bid+q.entryFee+q.exitFee)/(target.binary?unit:mid)};
+  if(target.binary) {
+    values.impliedYes=mid/unit;
+    values.breakEvenYes=(q.ask+q.entryFee)/unit;
+  } else if(target.previous>0) values.sinceCloseBp=10000*(mid/target.previous-1);
+  return {...row,values,received};
+}

@@ -102,21 +102,27 @@ export function plan(signal,target,prior,history) {
   if(exits && (!Array.isArray(exits) || exits[0]!==32000 || exits.length!==3 ||
     exits.some((t,i)=>!Number.isSafeInteger(t)||t>3600000||(i && t-exits[i-1]<10000)) ||
     (target.close && received+exits.at(-1)+7500>=target.close))) return;
-  const rule=exits?chooseExit(history,feed,exits):discover(history,feed);
+  const link=target.link;
+  const sample=link?history.filter(r=>r.link?.key===link.key):history;
+  const rule=exits?chooseExit(sample,feed,exits):discover(history,feed);
   const side=rule && match(rule,signal)?rule.side:null;
   const limits=Object.fromEntries(Object.entries(prior.sides).map(([name,b])=>
     [name,b.ask+target.tolerance]));
   if(!Object.keys(limits).length) return;
   const id=digest([asset,target.rule,feed,signal.accession??signal.evidence.q.stamp]);
-  return {version:exits?2:1,id,signal,target,prior,rule,side,limits};
+  return {version:exits?(link?3:2):1,id,signal,target,prior,rule,side,limits};
 }
 
 export const stages=[500,12000,32000];
-export const schedule=p=>p.version===1?stages:[500,12000,...p.target.exits];
+export function schedule(p) {
+  if(p.version===1) return stages;
+  const deadlines=[500,12000,...p.target.exits];
+  return p.version===3?deadlines.flatMap(t=>[t,t+2500]):deadlines;
+}
 export function admissible(p,book,index) {
   const start=p.signal.received+schedule(p)[index];
   return !!book && book.rule===p.target.rule && book.sent>=start && book.at>=book.sent &&
-    book.at<=start+7500 && book.time>=start && book.time<=book.at &&
+    book.at<=start+(p.version===3?2000:7500) && book.time>=start && book.time<=book.at &&
     (!p.target.close || book.at<p.target.close);
 }
 
@@ -140,17 +146,41 @@ function compare(p,books,name) {
     remaining:exit&&first?bp(mid(exit)-mid(first),capital):null};
 }
 
+// Require two separate observations of executable size. Charge the
+// worse price and larger fee. This is a stress test, not a queue model.
+export function persistent(a,b) {
+  if(!a || !b) return null;
+  const pair=(q,r)=>q && r && ({ask:Math.max(q.ask,r.ask),bid:Math.min(q.bid,r.bid),
+    worst:Math.max(q.worst,r.worst),entryFee:Math.max(q.entryFee,r.entryFee),exitFee:Math.max(q.exitFee,r.exitFee)});
+  const sides={};
+  for(const [name,q] of Object.entries(a.sides)) {
+    const r=b.sides[name];
+    if(r) sides[name]={...pair(q,r),large:pair(q.large,r.large)};
+  }
+  return {sides};
+}
+
 export function settle(p,captures) {
-  if(![1,2].includes(p.version) || captures.length!==schedule(p).length) throw Error('Invalid event sequence');
+  if(![1,2,3].includes(p.version) || captures.length!==schedule(p).length) throw Error('Invalid event sequence');
   const books=captures.map((b,i)=>admissible(p,b,i)?b:null);
   const {feed,asset,values,event,received}=p.signal;
-  const results=exit=>Object.fromEntries(Object.keys(p.limits).map(name=>[name,compare(p,[books[0],books[1],exit],name)]));
-  const horizons=p.version===2?p.target.exits.map((hold,i)=>({hold,sides:results(books[i+2])})):null;
+  const checked=p.version===3;
+  const path=checked?books.filter((_,i)=>i%2===0).map((a,i)=>persistent(a,books[2*i+1])):books;
+  const results=exit=>Object.fromEntries(Object.keys(p.limits).map(name=>{
+    const cost=compare(p,[path[0],path[1],path[exit]],name);
+    if(checked) {
+      const first=compare(p,[books[0],books[2],books[2*exit]],name);
+      cost.displayed=first.filled;
+      cost.indicated=first.net;
+    }
+    return [name,cost];
+  }));
+  const horizons=p.version>=2?p.target.exits.map((hold,i)=>({hold,sides:results(i+2)})):null;
   const hold=p.rule?.hold??32000;
-  const sides=horizons?horizons.find(x=>x.hold===hold).sides:results(books[2]);
+  const sides=horizons?horizons.find(x=>x.hold===hold).sides:results(2);
   return {id:p.id,asset,feed,values,received,sourceLag:received-event,symbol:p.target.symbol,
     missing:books.filter(x=>!x).length,entryLag:books[0]?books[0].at-received:null,
-    side:p.side,sides,...(horizons && {horizons,hold,...(p.signal.release && {accession:p.signal.accession}),observed:p.signal.observed??received,decision:p.rule})};
+    ...(checked && {link:p.target.link}),side:p.side,sides,...(horizons && {horizons,hold,...((p.signal.release || checked) && {accession:p.signal.accession}),observed:p.signal.observed??received,decision:p.rule})};
 }
 
 // Each candidate sees the same arrivals and entry books at all deadlines.
@@ -173,7 +203,11 @@ export function summarize(rows) {
   const marked=rows.filter(r=>r.filled && r.remaining!==null);
   const unchanged=marked.filter(r=>r.before===0);
   const {expectancy,hitRate}=measureHitRateAndExpectancy(rows.map(x=>x.net));
-  return {n:rows.length,filled:rows.filter(x=>x.filled).length,unpriced:rows.filter(x=>x.filled&&x.reason).length,
+  const checked=rows.filter(r=>r.displayed!==undefined);
+  return {...(checked.length && {checked:checked.length,displayed:checked.filter(r=>r.displayed).length,
+      persistent:checked.filter(r=>r.filled).length,indicated:mean(checked.map(r=>r.indicated)),
+      confirmed:mean(checked.map(r=>r.net))}),
+    n:rows.length,filled:rows.filter(x=>x.filled).length,unpriced:rows.filter(x=>x.filled&&x.reason).length,
     beforeReprice:unchanged.length,unchangedNet:unchanged.length?mean(unchanged.map(r=>r.net)):null,
     prior:marked.length?mean(marked.map(r=>r.before)):null,remaining:marked.length?mean(marked.map(r=>r.remaining)):null,
     net:expectancy,hitRate,wait:mean(rows.map(x=>x.wait)),lead:mean(lead),stress:mean(rows.map(x=>x.stress)),
