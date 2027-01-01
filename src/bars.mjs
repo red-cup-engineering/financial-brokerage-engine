@@ -79,4 +79,4 @@ export function replaySession(panel,id,prior) {
   return study;
 }
 
-export { chartOrigin,chartWindow,parseBars } from './us-session.mjs';
+export { chartOrigin,chartWindow,parseBars,minuteWindow,supplementBars } from './us-session.mjs';
