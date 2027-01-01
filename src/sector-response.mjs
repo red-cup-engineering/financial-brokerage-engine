@@ -69,7 +69,7 @@ function testLink(rows,source,target) {
   const baseline=Math.min(flat,mean(held.map(r=>(r.y-reference)**2)));
   if(!(baseline>0)) return;
   const improvement=1-mean(held.map(r=>(r.y-predict(r))**2))/baseline;
-  return {key:source+' → '+target,source,target,field,model,improvement,train:train.length,
+  return {key:source+' → '+target,source,target,field,model,reference,improvement,train:train.length,
     held:held.length,through:held.at(-1).end};
 }
 
@@ -97,7 +97,10 @@ export function sectorScreen(candidates,blocks,now) {
   }).filter(f=>f.groups.size>=4);
   const latest=frames.at(-1);
   const sectors=[...new Set(directory.values())].sort();
-  const links=[];
+  // Use the same date boundary for every direction. Rank before looking
+  // at any of the final third, including other sectors' outcomes.
+  const boundary=frames[Math.floor(frames.length*2/3)]?.start;
+  const links=[],reserved=new Map();
   for(const source of sectors) for(const target of sectors) {
     if(source===target) continue;
     const rows=[];
@@ -107,10 +110,25 @@ export function sectorScreen(candidates,blocks,now) {
       const x=contrast(a.groups,source,target),out=contrast(b.groups,target,source);
       if(x && out) rows.push({start:a.start,end:b.end,x,y:out.move});
     }
-    const result=testLink(rows,source,target);
-    if(result) links.push(result);
+    const result=testLink(rows.filter(r=>r.end<boundary),source,target);
+    if(result) {
+      links.push(result);
+      reserved.set(result.key,rows.filter(r=>r.start>=boundary));
+    }
   }
   links.sort((a,b)=>b.improvement-a.improvement || a.key.localeCompare(b.key));
+  // Only the preselected shortlist can consume the final observations.
+  // Keep its original order, even when the first choice fails.
+  for(const link of links.slice(0,5)) {
+    if(link.improvement<=0) break;
+    const rows=reserved.get(link.key);
+    if(rows.length<5) continue;
+    const error=predict=>mean(rows.map(r=>(r.y-predict(r))**2));
+    const reference=Math.min(error(()=>0),error(()=>link.reference));
+    const loss=error(r=>predictDeterministicRidge(link.model,[r.x[link.field]||0]));
+    link.check={n:rows.length,gain:reference>0?1-loss/reference:null,passed:loss<reference};
+    link.through=rows.at(-1).end;
+  }
   return {frames:frames.length,eligible:directory.size,groups:sectors.length,links,latest};
 }
 
@@ -124,7 +142,7 @@ export function chooseSector(screen,history) {
     const measured=rows.filter(r=>r.side);
     if(missing>=3 && missing>n/2) return -2;
     if(n>=32 && measured.reduce((net,r)=>net+r.sides[r.side].stress,0)<=0) return -1;
-    return n>0 && n<32?2:Number(link.improvement>0);
+    return n>0 && n<32?3:link.check?.passed?2:Number(link.improvement>0);
   };
   return screen.links.slice().sort((a,b)=>rank(b)-rank(a))[0];
 }
