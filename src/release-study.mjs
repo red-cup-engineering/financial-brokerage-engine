@@ -1,3 +1,5 @@
+import {addTiming,addCondition,periodTest} from './conditions.mjs';
+export {conditionScreens,exposureId} from './conditions.mjs';
 import {digest} from './experiment.mjs';
 import {summarize} from './event-study.mjs';
 import {pairedEvidence} from './validation.mjs';
@@ -11,6 +13,7 @@ const mean=xs=>xs.reduce((sum,x)=>sum+x,0)/xs.length;
 // Add cache residence to elapsed time since first local receipt. Never
 // let a restart, a duplicate delivery or a fresh book reset the deadline.
 export function releaseDeadline(source,row) {
+  if(source.traffic || source.asset==='Dispatch') return Math.min(row.expiry,row.event+5*60000);
   if(source.grid) return Math.min(row.expiry,row.event+300000);
   if(source.station) return Math.min(row.expiry,row.event+720000);
   if(source.item) return Math.min(row.expiry,(row.checkedSince??row.observed-900000)+900000,
@@ -26,9 +29,9 @@ export function revision(previous,source,row,recent=[],season=[]) {
   if(previous && (row.event<previous.event || row.observed<previous.observed ||
      previous.fingerprint===fingerprint)) return previous;
   const revised=previous?.key===row.key;
-  const late=!source.grid && (!previous || row.observed-previous.observed>(source.item?45:source.currency?5:1)*day);
+  const late=source.traffic?(!previous || !row.continuous):!source.grid && (!previous || row.observed-previous.observed>(source.item?45:source.currency?5:1)*day);
   const expiry=(source.grid?row.event:row.observed)+source.ttl;
-  const accession=digest([row.asset,row.key,fingerprint]);
+  const accession=digest(source.traffic?[row.asset,row.event,fingerprint]:[row.asset,row.key,fingerprint]);
   const values={...row.values};
   const expectations=expect(source,row,recent,season);
   Object.assign(values,expectations.surprises);
@@ -58,7 +61,7 @@ export function expect(source,row,recent,season=[]) {
     surprises[method+'_'+field]=delta;
     estimates.push({method,field,expected:n,delta,witnesses:witnesses.map(x=>x.source)});
   };
-  const fields=source.grid?['ramp','megawatts']:Object.keys(row.values);
+  const fields=source.grid && !row.mix?['ramp','megawatts']:Object.keys(row.values);
   for(const field of fields) {
     const training=past.filter(r=>Number.isFinite(r.raw[field])).slice(-12);
     if(training.length) add('last',field,training.at(-1).raw[field],training.slice(-1));
@@ -80,7 +83,7 @@ export function expect(source,row,recent,season=[]) {
 }
 
 export const exitsFor=asset=>['BTC','ETH'].includes(asset)?[32000,60000,120000]:
-  ['NewYork','Texas','Weather','Sectors'].includes(asset)?[32000,90000,210000]:[32000,300000,1800000];
+  ['NewYork','Texas','Weather','Sectors','Dispatch','Airports'].includes(asset)?[32000,90000,210000]:[32000,300000,1800000];
 
 // Only predictions made before entry are evidence for a source. Time
 // blocks group repeated events. They cannot certify a searched strategy.
@@ -102,14 +105,8 @@ export function accumulate(days,row) {
   };
   if(row.side) add(JSON.stringify([row.feed,row.hold]));
   if(row.edge?.version===7) {
-    const control=row.edge.benchmark?row.sides[row.edge.control]:null;
-    const list=days.timing??[];
-    const previous=list.find(d=>d.date===date)??{date,n:0,net:0,stress:0,lead:0,increment:0,late:0,missing:0};
-    const absent=row.side && (!r.filled || r.reason || r.waitMissing) || row.edge.benchmark && (!control?.filled || control.reason);
-    const updated={date,n:previous.n+Number(!!row.side),net:previous.net+(r?.net??0),stress:previous.stress+(r?.stress??0),
-      lead:previous.lead+(r?r.net-r.wait:0),increment:previous.increment+(r?.stress??0)-(control?.stress??0),
-      late:previous.late+Number(!!row.side && row.entry>500),missing:previous.missing+Number(!!absent)};
-    next.timing=[...list.filter(d=>d.date!==date),updated].sort((a,b)=>a.date-b.date).slice(-64);
+    next.timing=addTiming(days.timing??[],row);
+    if(row.link?.condition?.activity) next.conditions=addCondition(days.conditions??[],row);
   }
   if(row.side && row.link?.protocol===4) {
     add('policy');
@@ -127,14 +124,8 @@ export function repeatability(days,now,streams) {
   const summary={dates:rows.length,trades:count('n'),delayed:count('late'),missing:count('missing')};
   if(summary.missing) return {...summary,status:'Incomplete clock comparison'};
   if(rows.filter(r=>r.n).length<36) return {...summary,status:'Collecting later dates'};
-  const check=period=>{
-    const scores=['stress','lead','increment'].map(k=>pairedEvidence(period.map(d=>d[k]/Math.max(1,d.n)),2));
-    const floor=Math.min(...scores.map(s=>s.bootstrap.lower));
-    const adjusted=Math.min(1,Math.max(...scores.map(s=>s.signTail))*streams);
-    return {floor,adjusted,dates:period.length,passed:floor>0 && adjusted<=.05};
-  };
   const cut=Math.floor(rows.length/2);
-  const first=check(rows.slice(0,cut)),repeat=check(rows.slice(cut));
+  const first=periodTest(rows.slice(0,cut),streams),repeat=periodTest(rows.slice(cut),streams);
   return {...summary,first,repeat,status:first.passed && repeat.passed?'Replicated in simulation':'Advantage unconfirmed'};
 }
 

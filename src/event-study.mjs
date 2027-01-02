@@ -1,3 +1,4 @@
+import {marketCondition} from './conditions.mjs';
 import {edgeStudy,sourceField} from './edge.mjs';
 export {edgeStudy};
 import {digest,unit} from './experiment.mjs';
@@ -194,6 +195,10 @@ export function plan(signal,target,prior,history) {
   if(exits && (!Array.isArray(exits) || exits[0]!==32000 || exits.length!==3 ||
     exits.some((t,i)=>!Number.isSafeInteger(t)||t>3600000||(i && t-exits[i-1]<10000)) ||
     (target.close && received+exits.at(-1)+7500>=target.close))) return;
+  if(target.conditions===1 && target.link) {
+    const condition=marketCondition(history,signal,target);
+    target={...target,link:{...target.link,condition}};
+  }
   const link=target.link;
   // Filing item flags vary across issuers. Pool by filing feed, retaining
   // instrument-specific quotes and costs on each individual observation.

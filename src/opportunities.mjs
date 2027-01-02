@@ -1,3 +1,4 @@
+import {conditionScreens,exposureId} from './conditions.mjs';
 import {diagnosis,minimum,sample} from './edge.mjs';
 import {digest,unit} from './experiment.mjs';
 import {pairedEvidence} from './validation.mjs';
@@ -34,15 +35,28 @@ export function stationLinks(sites,candidates,locations) {
   return [...selected.values()].sort((a,b)=>a.site.id.localeCompare(b.site.id)).slice(0,24);
 }
 
+// Match only airports whose operational status changed. Location is a
+// hypothesis about exposure, never a substitute for a settlement reading.
+export function airportLinks(traffic,sites,candidates,places) {
+  const affected=sites.filter(s=>traffic.changed.includes(s.id.slice(1)));
+  const links=stationLinks(affected,candidates,places);
+  const bySymbol=new Map(links.flatMap(({site,candidates})=>candidates.map(c=>[c.symbol,{...c,
+    mechanism:'Airport disruption near '+site.city+' could reflect local weather or interrupt operations',
+    airport:site.id,registry:site.registry}])));
+  return candidates.map(c=>bySymbol.get(c.symbol)??c);
+}
+
 // Station-specific evidence, reported transmission channels and measured
 // responses compete. A word like "weather" cannot link two distant markets.
 function transmission(source,c,terms,hit) {
   if(c.mechanism) return c.mechanism;
   if(source.grid) {
+    if(source.asset==='Dispatch' && c.region==='TX' && c.city)
+      return 'Texas wind and solar output could signal local weather';
     if(c.city && source.asset==='NewYork' && c.city==='New York') return 'Temperature drives local cooling and heating demand';
     if(c.city && source.asset==='Texas' && c.region==='TX') return 'Regional electricity demand responds to temperature';
     if(hit && /\b(?:power|electricity|utility|generation)\b/iu.test(hit.text) &&
-      (source.asset==='Texas'?/\b(?:Texas|ERCOT)\b/iu:/\b(?:New York|NYISO)\b/iu).test(hit.text))
+      (['Texas','Dispatch'].includes(source.asset)?/\b(?:Texas|ERCOT)\b/iu:/\b(?:New York|NYISO)\b/iu).test(hit.text))
       return 'Disclosed regional power exposure';
     return;
   }
@@ -82,7 +96,7 @@ export function replication(rows,tests=1,archive) {
 
 // This is a research budget, never an account weight. Score one prospective
 // payoff per observation and arm. Do not pick a profitable exit after the fact.
-export function track(rows,tests=1,archive) {
+export function track(rows,tests=1,archive,conditions) {
   const chosen=rows.filter(r=>r.side);
   const returns=chosen.map(r=>r.sides[r.side]);
   const costs=rows.map(r=>r.sides[r.side??(r.sides.buy?'buy':'yes')]);
@@ -91,13 +105,18 @@ export function track(rows,tests=1,archive) {
   const lead=returns.length?average(returns.map(x=>x.net-x.wait)):null;
   const miss=costs.filter(x=>!x.filled || x.reason).length;
   const screen=replication(rows,tests,archive);
-  const gain=screen.passed && chosen.length>=4 && !returns.some(x=>x.reason)?
-    Math.max(0,Math.min(stress,lead))*chosen.length/(rows.length+8):0;
-  return {trials:rows.length,chosen:chosen.length,net,stress,lead,miss,gain,screen};
+  const gain=conditions?.passed && chosen.length>=4 && !returns.some(x=>x.reason)?
+    Math.max(0,Math.min(stress,lead,conditions.floor))*chosen.length/(rows.length+8):0;
+  return {trials:rows.length,chosen:chosen.length,net,stress,lead,miss,gain,screen,conditions};
 }
 
-export function budget(logs) {
-  const sources=Object.entries(logs).map(([asset,log])=>({asset,...track(log.history.filter(r=>r.link),Object.keys(logs).length,log.days?.policy)}));
+export function budget(logs,now,streams=Object.keys(logs).length) {
+  const sources=Object.entries(logs).map(([asset,log])=>{
+    const screens=conditionScreens(log.days,now,streams);
+    const trials=Map.groupBy(log.history.filter(r=>r.link),r=>exposureId(r.feed,r.link.key));
+    const records=[...trials].map(([id,rows])=>track(rows,streams,undefined,screens.get(id)));
+    return {asset,...(records.sort((a,b)=>b.gain-a.gain)[0]??track([]))};
+  });
   const weights=sources.some(r=>r.gain>0)?
     allocate(sources.map(r=>r.gain),sources.map(r=>1/Math.sqrt(1+r.chosen)),'public-release-research').weights:[];
   // Two standing inquiries per arrival. Award one extra measurement to
@@ -172,7 +191,7 @@ export function responses(observations,blocks,cutoff=Infinity) {
   return out;
 }
 
-export function shortlist(source,candidates,history,number,slots=2,signals=new Map(),days={}) {
+export function shortlist(source,candidates,history,number,slots=2,signals=new Map(),days={},screens=new Map()) {
   const vocabulary=words(source.topic+' '+source.feed);
   const prior=new Map();
   for(const r of history) if(r.link && r.feed===source.feed) {
@@ -193,7 +212,7 @@ export function shortlist(source,candidates,history,number,slots=2,signals=new M
     for(const term of terms) frequencies.set(term,(frequencies.get(term)??0)+1);
     const support=(hit?2:0)+(response?.strength??0)*12;
     const mechanism=transmission(source,candidate,terms,hit);
-    const record=track(prior.get(key)??[],Math.max(1,prior.size),days[JSON.stringify(['exposure',source.feed,key])]);
+    const record=track(prior.get(key)??[],Math.max(1,prior.size),days[JSON.stringify(['exposure',source.feed,key])],screens.get(exposureId(source.feed,key)));
     const reason=diagnosis(prior.get(key)??[]);
     // Keep one viable question in the rotation through a full split
     // and eight subsequent decisions. The other slot keeps exploring.
@@ -205,6 +224,7 @@ export function shortlist(source,candidates,history,number,slots=2,signals=new M
     const priority=record.gain>0?1000+record.gain:failed?-record.trials:
       support+(replicating?32+windows:0)+Number(record.trials>0)/4-record.miss/(record.trials+1);
     const link={key,sector,subject,terms,response,mechanism,reason,
+      ...(candidate.airport && {airport:candidate.airport,registry:candidate.registry}),
       exposure:candidate.place?.code?candidate.place:undefined,witness:candidate.place?.source??hit?.source,
       excerpt:candidate.place?.excerpt??hit?.text.slice(0,240),
       tested:record.trials,windows,chosen:record.chosen,net:record.net,score:record.gain};
