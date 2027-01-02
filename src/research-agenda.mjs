@@ -1,4 +1,4 @@
-import { programJob,enroll,runProgram } from './issuer-programs.mjs';
+import { programJob,enroll,runProgram,reviewHistory } from './issuer-programs.mjs';
 import { learnReturns,registerResearch } from './research-returns.mjs';
 import { planResearch,synthesizeMethods } from '@red-cup-engineering/computer-system-platform/research-allocation';
 import { decisionGap,tryTransfer } from './issuer-transfer.mjs';
@@ -190,5 +190,8 @@ export async function commission(s,pairs,at,read,archive) {
   state.latest={at,budget,tier,projects,estimates,programs:methods.map(m=>m.method),reserved:plan.reserved,used,eligible:plan.eligible,results,
     deferred:next && {asset:byId.get(next.id).q.asset,method:next.method,points:next.points}};
   if(results.length) state.lastWork=state.latest;
-  if(read.infer) enroll(s,at,archive,read.project);
+  if(read.infer) {
+    enroll(s,at,archive,read.project);
+    if(read.project) await reviewHistory(s,at,archive);
+  }
 }

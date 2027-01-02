@@ -10,7 +10,18 @@ export function sharedMemory(data,project,at) {
   return readResearchMemory(data,{...terms,project,at,ttl:3*day});
 }
 export function learnReturns(state,project,at) {
-  return researchMemory({...terms,project,at,observations:state.outcomes??[],window:512});
+  // An unchanged rule has zero incremental payoff on every possible
+  // book. Charge the work now while the randomized pair awaits prices.
+  const pending=(state.open??[]).filter(x=>x.received<at && identicalTreatment(x,x.trial))
+    .map(x=>({id:x.id,method:x.method,decided:x.decided,at:x.received,status:'unchanged',
+      block:new Date(x.decided).toISOString().slice(0,10),cost:x.cost}));
+  const observations=[...(state.outcomes??[]),...pending];
+  return researchMemory({...terms,project,at,observations,window:512});
+}
+
+function identicalTreatment(x,trial) {
+  return x.blockId && x.id!==x.blockId && x.received>x.decided &&
+    trial?.fair.original===trial?.fair.researched && trial?.fair.original!==undefined;
 }
 
 function record(state,assignment,at,status,trial) {
@@ -44,7 +55,11 @@ function record(state,assignment,at,status,trial) {
       }
     }
   }
-  state.outcomes=[...(state.outcomes??[]),result].slice(-512);
+  // An unpriced arm remains missing in the pair, even when the
+  // incremental comparison against the same issuer is already known.
+  const outcome=status==='missing' && identicalTreatment(assignment,trial)
+    ? {...result,status:'unchanged',at:assignment.received}:result;
+  state.outcomes=[...(state.outcomes??[]),outcome].slice(-512);
   state.recent=[...(state.recent??[]),{...assignment,result,trial}].slice(-16);
 }
 

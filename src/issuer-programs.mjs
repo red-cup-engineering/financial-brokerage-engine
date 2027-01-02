@@ -1,4 +1,5 @@
-import { assignPair,assignmentEffect,discoverProviders,inventMethod } from '@red-cup-engineering/computer-system-platform/research-program';
+import { assignPair,assignmentEffect,discoverProviders,inventMethod,selectDiscovery } from '@red-cup-engineering/computer-system-platform/research-program';
+import { reports,statementPanel } from '@red-cup-engineering/issuer-research-media-service/filing-history';
 import { seededStream } from '@red-cup-engineering/signcraft/randomization/stream';
 import { proposeMeasurement } from './issuer-inference.mjs';
 import { panel } from './issuer-transfer.mjs';
@@ -14,7 +15,10 @@ const token=s=>s.toLowerCase().match(/[a-z]{4,}/gu)??[];
 export function enroll(s,at,archive,project) {
   if(!archive||!project) return;
   const log=s.agenda.study??={version:1,excluded:[],blocks:[],providers:[],count:0};
-  if(log.next || (s.agenda.open??[]).filter(x=>x.blockId).length>=6) return;
+  // Two books per sample, with four regular attempts in a 25-minute
+  // entry window. Keep the historical review running when slots are full.
+  const open=s.agenda.open??[];
+  if(log.next || open.length>22 || open.filter(x=>x.blockId).length>=8) return;
   const busy=new Set((s.agenda.open??[]).map(x=>x.trial.question));
   const pool=s.pending.filter(q=>q.at<at && q.market.close>at+2*3600000 && q.market.quoted &&
     !q.withdrawn && !busy.has(q.id) && !log.excluded.includes(q.id) && q.rivals?.length===2 &&
@@ -63,6 +67,10 @@ function design(q,data,log) {
   const frequency=f=>used.filter(k=>k===f.tag).length;
   const fields=data.fields.slice().sort((a,b)=>frequency(a)-frequency(b)||
     digest([q.id,a.tag]).localeCompare(digest([q.id,b.tag]))).slice(0,10);
+  return measurements(data,fields);
+}
+
+function measurements(data,fields) {
   const catalog=fields.map(f=>({name:f.tag,label:f.label.slice(0,80)}));
   const rows=data.events.map((event,i,events)=>{
     const next=events[i+1];
@@ -70,6 +78,54 @@ function design(q,data,log) {
       ...(next?{target:next.growth-event.growth,labelAt:next.available+day}:{})};
   });
   return {catalog,rows};
+}
+
+// Reconstruct one filing catalog per cutoff. The answer must be outside
+// training AND outside the four observations used by the inner screen.
+export async function reviewFiling(q,data,lag,series=reports({data,at:q.at},q.cik)) {
+  const subject=String(Number(q.cik)),end=series.findIndex(r=>r.id===q.filing);
+  if(end<21+lag) return;
+  const cutoff=series[end-lag],at=cutoff.available+day+1;
+  const original=statementPanel({data,at:cutoff.available},q.cik,cutoff.id);
+  if(!original||original.fields.length<2||original.events.length!==18) return;
+  const key=f=>digest([Number(q.cik),cutoff.id,f.tag]);
+  const fields=original.fields.sort((a,b)=>key(a).localeCompare(key(b))).slice(0,10);
+  const input=measurements(original,fields);
+  const forecasts={};
+  for(const rule of ['pooled','stable']) {
+    const method=await inventMethod({...input,at,rule,propose:async()=>undefined});
+    forecasts[rule]=method.accepted?method.prediction:null;
+  }
+  const next=series[end-lag+1],labelAt=next.available+day;
+  const available=labelAt>at && labelAt<=q.at && Math.abs((next.at-cutoff.at)/day-91)<=18;
+  return {id:digest([subject,cutoff.id]),subject,at,labelAt,...forecasts,
+    actual:available?next.growth-cutoff.growth:null};
+}
+
+// Independent of available trading hours and quote capacity. Reuse prior
+// journal inputs and limit each cycle to one issuer and eight past decisions.
+export async function reviewHistory(s,at,archive) {
+  const log=s.agenda.study;
+  if(!log||!archive) return;
+  const history=log.history??=[];
+  const q=s.pending.find(r=>r.market.quoted && !r.withdrawn && r.at<at && r.filing && r.cik &&
+    !history.some(h=>h.subject===String(Number(r.cik)) && (h.filing===r.filing || h.observed>=r.at)));
+  if(!q) return;
+  const subject=String(Number(q.cik)),data=archive(q.source);
+  const series=reports({data,at:q.at},q.cik);
+  const rows=[];
+  for(let lag=1;lag<=8;lag++) {
+    const row=await reviewFiling(q,data,lag,series);
+    if(row) rows.push(row);
+  }
+  const entry={subject,filing:q.filing,source:q.source,observed:q.at,at,rows};
+  log.history=[...history.filter(h=>h.subject!==subject),entry].slice(-256);
+}
+
+function learning(log,at,before=at,exclude) {
+  const observations=(log.history??[]).filter(h=>h.at<at).flatMap(h=>h.rows);
+  const rows=observations.filter(r=>r.actual!==null);
+  return {...selectDiscovery({rows,before,exclude}),missing:observations.length-rows.length};
 }
 
 async function discover(log,q,program,catalog,at,read) {
@@ -103,15 +159,21 @@ export async function runProgram(s,job,at,read,infer,archive) {
   const data=panel(q,archive);
   const {catalog,rows}=design(q,data,log);
   let proposal;
-  const result=await inventMethod({catalog,rows,at,history:log.blocks.map(b=>b.signature),
+  const selection=learning(log,at,rows.at(-5).at,String(Number(q.cik)));
+  const result=await inventMethod({catalog,rows,at,rule:selection.rule,history:log.blocks.map(b=>b.signature),
     propose:async input=>{
       proposal=await proposeMeasurement(q,assignment.id,input,at,infer);
       return proposal.status==='Proposed'?proposal.choice:undefined;
     }});
+  if(result.origin==='search' && result.accepted && !selection.supported) {
+    result.accepted=false;
+    result.status='Screen passed, search lacks support';
+    delete result.prediction;
+  }
   const discovery=await discover(log,q,result.method,catalog,at,read);
   const received=Math.max(at,proposal.received,...discovery.queries.map(r=>r.at??0));
   const block={assignment,arms:[],asset:q.asset,comparison:control.asset,source:q.source,filing:q.filing,
-    at:received,proposal,discovery,...result};
+    at:received,proposal,discovery,selection,...result};
   log.blocks=[...log.blocks,block].slice(-128);
   log.excluded=[...log.excluded,q.id,control.id].slice(-512);
   log.count++;
@@ -126,9 +188,9 @@ export function experimentReport(log,at) {
   if(!log) return;
   const summary=assignmentEffect(log.blocks.filter(b=>b.arms.length===2),at);
   const trials=log.blocks.slice(-5).map(b=>({asset:b.asset,control:b.comparison,at:b.at,
-    proposal:b.proposal.status,origin:b.origin,method:b.method,status:b.status,accepted:b.accepted,
+    proposal:b.proposal.status,origin:b.origin,selection:b.selection,method:b.method,status:b.status,accepted:b.accepted,
     error:b.test?.error,baseline:b.test?.baseline,provider:b.discovery.receipt?.provider,
     discovered:b.discovery.providers,usable:b.discovery.receipt?.usable,actions:b.actions}));
-  return {count:log.count,assigned:Boolean(log.next),pending:log.blocks.filter(b=>b.arms.length<2).length,
+  return {learning:learning(log,at),count:log.count,assigned:Boolean(log.next),pending:log.blocks.filter(b=>b.arms.length<2).length,
     providers:new Set(log.providers.map(p=>p.provider)).size,expired:log.expired??0,summary,trials};
 }
