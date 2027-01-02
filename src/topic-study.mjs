@@ -1,6 +1,6 @@
-import { indexedStories,searchIndex } from '@red-cup-engineering/newswire-engine/sources/publisher-index';
+import { revisitSource } from '@red-cup-engineering/web-source-acquisition-engine/survey';
 import { digest } from './experiment.mjs';
-import { providers,identifiesIssuer } from './publisher-research.mjs';
+import { providers,issuerSurvey } from './publisher-research.mjs';
 
 const day=86400000;
 const normalize=text=>text.toLowerCase().replace(/[^a-z0-9]+/gu,' ').trim();
@@ -29,26 +29,24 @@ export async function followTopic(s,at,read) {
     .sort((a,b)=>a.topic.after-b.topic.after)[0];
   if(!q) return;
   const t=q.topic;
-  t.after=at+day;
-  const url=searchIndex(q.subject,{terms:[t.phrase]});
-  try {
-    const page=await read(url,'bytes');
-    if(page.at>=Math.min(q.market.close,t.until)) {t.verdict='Incomplete';return;}
-    const rows=indexedStories(page).filter(r=>r.reported>t.registered &&
-      normalize(r.title).includes(t.phrase) && identifiesIssuer(q,r.title));
-    t.reads=[...(t.reads??[]),{source:page.id,at:page.at,url}];
-    t.checks++;
-    for(const row of rows) {
-      const id=digest(normalize(row.title));
-      if(t.hosts.includes(row.host)||t.challengers.some(c=>c.host===row.host||c.id===id)) continue;
-      providers(s,row.host);
-      t.challengers.push({id,host:row.host,reported:row.reported,source:row.source});
-      if(t.challengers.length===2) break;
-    }
-    if(t.challengers.length===2 || t.checks>=3) {
-      t.verdict=t.challengers.length===2?'persistent':'transient';
-      t.decided=page.at;
-      t.prediction=t[t.verdict];
-    }
-  } catch {s.failures++;}
+  const survey=issuerSurvey(q,read,1);
+  const result=await revisitSource(t,{at,interval:day,until:Math.min(q.market.close,t.until),
+    search:()=>survey.search({terms:[t.phrase]})});
+  if(result.status==='expired') {t.verdict='Incomplete';return;}
+  Object.assign(t,result.next);
+  if(result.status==='retry') {s.failures++;return;}
+  if(result.status!=='observed') return;
+  const rows=result.rows.filter(r=>r.reported>t.registered && normalize(r.title).includes(t.phrase));
+  for(const row of rows) {
+    const id=digest(normalize(row.title));
+    if(t.hosts.includes(row.host)||t.challengers.some(c=>c.host===row.host||c.id===id)) continue;
+    providers(s,row.host);
+    t.challengers.push({id,host:row.host,reported:row.reported,source:row.source});
+    if(t.challengers.length===2) break;
+  }
+  if(t.challengers.length===2 || t.checks>=3) {
+    t.verdict=t.challengers.length===2?'persistent':'transient';
+    t.decided=result.received;
+    t.prediction=t[t.verdict];
+  }
 }

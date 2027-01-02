@@ -1,3 +1,4 @@
+import { sourceSurvey, selectProvider } from '@red-cup-engineering/web-source-acquisition-engine/survey';
 import { indexedStories,searchIndex } from '@red-cup-engineering/newswire-engine/sources/publisher-index';
 import { digest } from './experiment.mjs';
 
@@ -53,32 +54,32 @@ export function identifiesIssuer(q,title) {
   return legal.startsWith(name+' ') && forms.some(word=>line.includes(' '+name+' '+word+' '));
 }
 
+export function issuerSurvey(q,read,limit) {
+  return sourceSurvey({
+    limit,
+    locate:query=>searchIndex(q.subject,query),
+    read:url=>read(url,'bytes'),
+    interpret:(page,{site})=>indexedStories(page,site),
+    accept:row=>identifiesIssuer(q,row.title)
+  });
+}
+
 export async function investigatePublishers(s,q,read) {
-  const queries=[];
+  const {search:pull,queries}=issuerSurvey(q,read,2+q.rivals.length);
   async function search(site,terms=[]) {
-    const url=searchIndex(q.subject,{site,terms});
-    const log={site,terms,url}; queries.push(log);
-    try {
-      const page=await read(url,'bytes');
-      Object.assign(log,{source:page.id,at:page.at});
-      q.at=Math.max(q.at,page.at);
-      const items=indexedStories(page,site);
-      const rows=items.filter(r=>identifiesIssuer(q,r.title));
-      log.excluded=items.length-rows.length;
-      log.count=rows.length;
-      return rows;
-    } catch {log.failed=true;return [];}
+    const {rows,receipt}=await pull({site,terms});
+    if(receipt.at!==undefined) q.at=Math.max(q.at,receipt.at);
+    return rows;
   }
-  const stories=await search(undefined,q.market.ticker?[q.market.ticker]:[]);
+  const stories=[...await search(undefined,q.market.ticker?[q.market.ticker]:[])];
   const candidates=[...new Set([...(q.settlement??[]),...stories.map(r=>r.host)])];
   const score=p=>(p.hits+1)/(p.pulls+2)+p.skill/(p.outcomes+5)+(s.cycles-(p.last??0))*0.005;
-  const ranked=candidates.map(host=>providers(s,host)).sort((a,b)=>
-    Number(!b.pulls)-Number(!a.pulls)||score(b)-score(a));
+  const ranked=candidates.map(host=>providers(s,host));
   q.topics=topics(stories,[q.subject,q.market.ticker,q.issuer].join(' '));
   q.publishers=candidates.length;
   // Ask one of the newly identified publishers for an independent
   // observation and commission a search specific to each explanation.
-  const p=ranked.find(v=>q.topics[0]?.hosts.includes(v.host))??ranked[0];
+  const p=selectProvider(ranked,{preferred:q.topics[0]?.hosts,score});
   if(p) {
     const rows=await search(p.host,q.topics.length?[q.topics[0].phrase]:[]);
     p.pulls++;p.last=s.cycles;

@@ -60,6 +60,7 @@
     "@red-cup-engineering/transaction-cost-replay-service": "0.1.5-dev.0",
     "@red-cup-engineering/causal-market-panel-assay-service": "0.1.5-dev.0",
     "@red-cup-engineering/return-risk-feature-measurement-service": "0.1.4-dev.0",
+    "@red-cup-engineering/web-source-acquisition-engine": "^0.0.17",
     "@red-cup-engineering/newswire-engine": "0.1.4-dev.0"
   },
   "files": [
