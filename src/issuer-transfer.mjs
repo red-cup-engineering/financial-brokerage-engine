@@ -51,7 +51,7 @@ export function transferTest(train,target,h,at) {
   return {folds,future,loss,control,reasons};
 }
 
-function priority(q,r,lab) {
+export function decisionGap(q) {
   // Value of resolving disagreement per dollar at risk, in basis points.
   // These are research estimates, never order limits. Use the original
   // paired models because the new study has no outcome at selection time.
@@ -60,9 +60,14 @@ function priority(q,r,lab) {
   const margins=q.rivals.map(h=>(binary?(yes?h.probability:1-h.probability)*unit:
     q.market.reference*unit*(1+h.forecast/(1+q.baseline)))-ask-q.cost-q.budget.reserve);
   const opposite=Math.sign(margins[0])!==Math.sign(margins[1]);
+  const potential=ask>0?Math.min(10000,10000*Math.abs(margins[0]-margins[1])/ask):0;
+  return {margins,opposite,potential};
+}
+
+function priority(q,r,lab) {
+  const {margins,opposite,potential}=decisionGap(q);
   const memory=lab.skills.find(x=>x.sic===q.document.sic);
   const probability=((memory?.wins??0)+1)/((memory?.n??0)+2);
-  const potential=Math.min(10000,10000*Math.abs(margins[0]-margins[1])/ask);
   const effort=1+lab.recent.filter(t=>t.peer===r.cik||t.cik===q.cik).length;
   return {margins,opposite,probability,potential,effort,score:potential*probability*(opposite?1:0.1)/effort};
 }
@@ -136,49 +141,51 @@ async function challenge(t,read,archive,at) {
   }
 }
 
-export async function investigateTransfers(s,at,read,archive) {
-  if(!read.infer) return;
+export async function transferOptions(s,at,read,archive) {
+  if(!read.infer) return [];
   const lab=s.transfers??={tried:[],open:[],recent:[],skills:[],attempts:0,proposed:0,scored:0};
   const due=lab.open.find(t=>!t.witness.verdict && t.witness.due<=at && t.at<at);
   if(due) await challenge(due,read,archive,at);
-  if(lab.retry>at) return;
+  if(lab.retry>at) return [];
   const queue=shortlist(s,lab,at);
   lab.queue=queue.length;
-  for(const pair of queue.slice(0,2)) {
-    const {q,r,from,to,key,value,links,reason,lead,broad}=pair;
-    const train=panel(r,archive),target=panel(q,archive);
-    const fields=train&&target?measurements(train,target,links,pair,archive):[];
-    if(!fields.length) {lab.tried.push(key);continue;}
-    const proposal=await proposeTransfer(pair,fields,at,read.infer);
-    lab.attempts++;
-    lab.last={from,to,...proposal};
-    if(proposal.status==='Model unavailable') {lab.retry=at+3600000;break;}
-    lab.tried.push(key);
-    if(proposal.status!=='Proposed'||proposal.received>=q.market.close) break;
-    const {choice,received}=proposal;
-    const test=transferTest(train,target,choice,received);
-    if(!test) {lab.last.status='Insufficient aligned history';break;}
-    const {left,right}=links.find(l=>l.name===choice.exposure);
-    left.source=r.document.source;right.source=q.document.source;
-    const {tag,kind,label,passage}=fields.find(f=>f.tag===choice.driver);
-    if(!passage) test.reasons.push('Driver lacks causal passage');
-    const period=test.folds.slice(0,-1).sort((a,b)=>Math.abs(b.a.y-b.rival)-Math.abs(a.a.y-a.rival))[0];
-    const filing=target.events[target.events.findIndex(e=>e.id===period.filing)+1].id;
-    const edges=[[r,left],[q,right]].flatMap(([issuer,passage])=>[
-      ['CIK/'+issuer.cik,'exposed','Exposure/'+choice.exposure,passage.source],
-      ['CIK/'+issuer.cik,'reports','Concept/'+tag,issuer.source]]);
-    if(lead) edges.push(['CIK/'+q.cik,'mentions','CIK/'+r.cik,lead.source]);
-    edges.push(['Model/'+proposal.result,'tests','Concept/'+tag,proposal.source]);
-    const graph=relationships(q,edges);
-    const study={id:q.id,key,asset:q.asset,from,to,cik:q.cik,peer:r.cik,at:received,sic:q.document.sic,
-      peerFiling:r.filing,filing:q.filing,directory:q.document.directory,reason,broad,lead,value,
-      left,right,choice,proposal,passage,driver:{tag,kind,label},graph:{id:graph.id,edges},test,
-      witness:{filing,due:received,attempts:0}};
-    lab.open.push(study);
-    lab.proposed++;
-    break;
-  }
-  lab.tried=lab.tried.slice(-2048);
+  return queue;
+}
+
+export async function tryTransfer(lab,pair,at,infer,archive) {
+  const {q,r,from,to,key,value,links,reason,lead,broad}=pair;
+  const train=panel(r,archive),target=panel(q,archive);
+  const fields=train&&target?measurements(train,target,links,pair,archive):[];
+  if(!fields.length) {lab.tried=[...lab.tried,key].slice(-2048);return 'No comparable fields';}
+  const proposal=await proposeTransfer(pair,fields,at,infer);
+  lab.attempts++;
+  lab.last={from,to,...proposal};
+  if(proposal.status==='Model unavailable') {lab.retry=at+3600000;return proposal.status;}
+  lab.tried=[...lab.tried,key].slice(-2048);
+  if(proposal.received<at || proposal.received>=q.market.close) return 'Outside observation window';
+  if(proposal.status!=='Proposed') return proposal.status;
+  const {choice,received}=proposal;
+  const test=transferTest(train,target,choice,received);
+  if(!test) {lab.last.status='Insufficient aligned history';return lab.last.status;}
+  const {left,right}=links.find(l=>l.name===choice.exposure);
+  left.source=r.document.source;right.source=q.document.source;
+  const {tag,kind,label,passage}=fields.find(f=>f.tag===choice.driver);
+  if(!passage) test.reasons.push('Driver lacks causal passage');
+  const period=test.folds.slice(0,-1).sort((a,b)=>Math.abs(b.a.y-b.rival)-Math.abs(a.a.y-a.rival))[0];
+  const filing=target.events[target.events.findIndex(e=>e.id===period.filing)+1].id;
+  const edges=[[r,left],[q,right]].flatMap(([issuer,passage])=>[
+    ['CIK/'+issuer.cik,'exposed','Exposure/'+choice.exposure,passage.source],
+    ['CIK/'+issuer.cik,'reports','Concept/'+tag,issuer.source]]);
+  if(lead) edges.push(['CIK/'+q.cik,'mentions','CIK/'+r.cik,lead.source]);
+  edges.push(['Model/'+proposal.result,'tests','Concept/'+tag,proposal.source]);
+  const graph=relationships(q,edges);
+  const study={id:q.id,key,asset:q.asset,from,to,cik:q.cik,peer:r.cik,at:received,sic:q.document.sic,
+    peerFiling:r.filing,filing:q.filing,directory:q.document.directory,reason,broad,lead,value,
+    left,right,choice,proposal,passage,driver:{tag,kind,label},graph:{id:graph.id,edges},test,
+    witness:{filing,due:received,attempts:0}};
+  lab.open.push(study);
+  lab.proposed++;
+  return 'Registered';
 }
 
 export function finishTransfer(s,q,outcome) {

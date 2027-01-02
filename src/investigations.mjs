@@ -1,5 +1,6 @@
+import { commission,scoreResearch } from './research-agenda.mjs';
 import { investigateNetwork,resolveNetwork,networkReport } from './issuer-network.mjs';
-import { investigateTransfers,finishTransfer,transferReport } from './issuer-transfer.mjs';
+import { transferOptions,finishTransfer,transferReport } from './issuer-transfer.mjs';
 export { observePolicies } from './issuer-transfer.mjs';
 import { valueReport } from './path-value.mjs';
 export { testValue } from './path-value.mjs';
@@ -57,21 +58,11 @@ export function observeLiquidity(s,changes) {
 // an earlier decision or transfer subsequent results to its publishers.
 export async function followTopic(s,at,read,archive) {
   if(archive && read.infer) await investigateNetwork(s,at,read,archive);
-  if(archive) await investigateTransfers(s,at,read,archive);
+  const pairs=archive?await transferOptions(s,at,read,archive):[];
   if(archive) await followPaths(s,at,read,archive);
   await resolveTopic(s,at,read);
   await investigateDisclosure(s,at,read);
-  const q=s.pending.filter(p=>p.revisit<=at && at<p.market.close && !p.topic)
-    .sort((a,b)=>a.revisit-b.revisit)[0];
-  if(!q) return;
-  const observation={...q,at,rivals:q.rivals.map(h=>({...h,leads:[]}))};
-  await investigatePublishers(s,observation,read);
-  q.revisit=at+7*day;
-  const {topics,publishers,queries}=observation;
-  q.followUp={at:observation.at,topics,publishers,queries,graph:relationships(observation),
-    leads:observation.rivals.map(h=>h.leads)};
-  registerTopic(s,observation);
-  if(observation.topic) q.topic=observation.topic;
+  await commission(s,pairs,at,read,archive);
 }
 
 export function friction(s,session,offer=unit) {
@@ -163,7 +154,7 @@ export async function propose(s,e,market,read) {
     (binary || market.session==='regular');
   q.question='Which better predicts the next filing, '+winner.name+' or '+other.name+'?';
   registerTopic(s,q);
-  q.revisit=q.at+7*day;
+  q.revisit=q.at+day;
   q.next=q.at+7*day;
   s.started++;
   s.seen=[...s.seen,market.key].slice(-2048);
@@ -206,7 +197,8 @@ export function settle(s,q,outcome) {
   if(binary && t?.execution?.entered) t.exit={at,source,incomplete:Boolean(invalid),
     netMicros:(invalid?0:Number(t.plan.yes===Boolean(yes))*unit)-t.execution.ask-q.cost};
   s.topics=s.topics.slice(-512);
-  s.closed=[...s.closed,{id:q.id,asset:q.asset,external:resolveExposure(s.lab,q,outcome),outcome,results,topicResult,netMicros,execution:q.execution,exit:q.exit}].slice(-32);
+  const research=scoreResearch(s,q,outcome,results);
+  s.closed=[...s.closed,{id:q.id,asset:q.asset,research,external:resolveExposure(s.lab,q,outcome),outcome,results,topicResult,netMicros,execution:q.execution,exit:q.exit}].slice(-32);
   resolveNetwork(s.network,q,outcome);
   finishTransfer(s,q,outcome);
   s.pending.splice(s.pending.indexOf(q),1);
@@ -215,7 +207,9 @@ export function settle(s,q,outcome) {
 export function inquiryReport(s) {
   if(!s) return;
   const {cycles,started,tests,failures,status,missed}=s;
-  return {cycles,started,tests,failures,status,missed,network:networkReport(s.network),transfers:transferReport(s.transfers),values:valueReport(s.values),paths:pathReport(s.paths),lab:disclosureReport(s.lab),experiments:s.pending.filter(q=>q.screen && q.external).slice(-12).map(q=>({
+  const a=s.agenda;
+  const allocation=a && {...a.latest,runs:a.runs,scored:a.scores.length,lastWork:a.latest.results.length?undefined:a.lastWork};
+  return {cycles,started,tests,failures,status,missed,allocation,network:networkReport(s.network),transfers:transferReport(s.transfers),values:valueReport(s.values),paths:pathReport(s.paths),lab:disclosureReport(s.lab),experiments:s.pending.filter(q=>q.screen && q.external).slice(-12).map(q=>({
       asset:q.asset,at:q.external.at,status:!q.external.qualified?'Historical checks failed':q.external.execution?.status??(q.external.plan?'Awaiting later quote':q.quoteCheck?.status??'Awaiting market'),
       netMicros:q.external.exit?.netMicros,incomplete:q.external.exit?.incomplete})),authority:'simulation only',open:s.pending.length,
     providers:s.providers.length,selected:s.providers.filter(p=>p.pulls).sort((a,b)=>b.last-a.last).slice(0,6),

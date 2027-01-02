@@ -5,9 +5,9 @@ import { setTimeout as wait } from 'node:timers/promises';
 const encode = value => Buffer.from(JSON.stringify(value));
 const check = (ok, error) => { if (!ok) throw new Error(error); };
 const MiB = 1048576;
-// Version 40 shares duplicate source requests and enforces fresh follow-up
-// receipts. Earlier recordings retain their original request sequence.
-const format = 40;
+// Version 41 allocates research before acquisition. Prior recordings
+// retain their sealed observations and original request order.
+const format = 41;
 const modelEndpoint='http://127.0.0.1:18174/v1/chat/completions';
 
 // The only non-GET resource is a local, credential-free inference call.

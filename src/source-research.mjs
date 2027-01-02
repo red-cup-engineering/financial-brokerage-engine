@@ -1,3 +1,4 @@
+import { allocateResearch } from '@red-cup-engineering/computer-system-platform/research-allocation';
 import { replayShares } from './share-execution.mjs';
 import { digest } from './experiment.mjs';
 import { develop, estimate, finish, mean, register } from './economic-research.mjs';
@@ -13,12 +14,21 @@ export function resume(previous) {
 // Explore unvisited series. Prefer informative series on subsequent passes
 // while increasing the priority of old observations to prevent starvation.
 export function choose(s,candidates,n) {
-  const prior=new Map(s.visits.map(v=>[v.key,v]));
-  const score=c=>{
-    const p=prior.get(c.key);
-    return p ? s.cycles-p.cycle+Math.max(-3,Math.min(3,p.reward)) : Infinity;
-  };
-  return candidates.slice().sort((a,b)=>score(b)-score(a) || b.quality-a.quality || a.key.localeCompare(b.key)).slice(0,n);
+  const catalog=new Map(candidates.map(c=>[c.key,c]));
+  const visits=new Map(s.visits.map(v=>[v.key,v]));
+  const peak=Math.max(1,...candidates.map(c=>c.quality));
+  // This catalog uses logical cycles. Only previously recorded visits are
+  // available. A measurement's yield can include a later net timing result.
+  const options=Array.from(catalog,([key,c])=>{
+    const prior=visits.get(key);
+    const age=prior?Math.min(1,(s.cycles-prior.cycle)/(1+catalog.size)):1;
+    return {id:key,question:key,method:key,cost:{reads:1},
+      impact:0.3+0.2*c.quality/peak+0.5*age};
+  });
+  const feedback=s.visits.map(v=>({id:v.key,method:v.key,at:v.cycle,
+    yield:0.5+Math.max(-3,Math.min(3,v.reward))/6}));
+  const plan=allocateResearch({at:s.cycles+1,budget:{reads:n},options,feedback});
+  return plan.selected.sort((a,b)=>b.points-a.points).map(item=>catalog.get(item.id));
 }
 export function visit(s,key,status,reward=0) {
   const prior=s.visits.find(v=>v.key===key);

@@ -64,14 +64,14 @@ export function issuerSurvey(q,read,limit) {
   });
 }
 
-export async function investigatePublishers(s,q,read) {
+export async function investigatePublishers(s,q,read,{focused=false,since}={}) {
   const {search:pull,queries}=issuerSurvey(q,read,2+q.rivals.length);
   async function search(site,terms=[]) {
     const {rows,receipt}=await pull({site,terms});
     if(receipt.at!==undefined) q.at=Math.max(q.at,receipt.at);
-    return rows;
+    return since===undefined ? rows : rows.filter(r=>r.reported>since && r.reported<=r.received);
   }
-  const stories=[...await search(undefined,q.market.ticker?[q.market.ticker]:[])];
+  const stories=focused?[]:[...await search(undefined,q.market.ticker?[q.market.ticker]:[])];
   const candidates=[...new Set([...(q.settlement??[]),...stories.map(r=>r.host)])];
   const score=p=>(p.hits+1)/(p.pulls+2)+p.skill/(p.outcomes+5)+(s.cycles-(p.last??0))*0.005;
   const ranked=candidates.map(host=>providers(s,host));
@@ -80,7 +80,7 @@ export async function investigatePublishers(s,q,read) {
   // Ask one of the newly identified publishers for an independent
   // observation and commission a search specific to each explanation.
   const p=selectProvider(ranked,{preferred:q.topics[0]?.hosts,score});
-  if(p) {
+  if(p && !focused) {
     const rows=await search(p.host,q.topics.length?[q.topics[0].phrase]:[]);
     p.pulls++;p.last=s.cycles;
     if(rows.length) p.hits++;
