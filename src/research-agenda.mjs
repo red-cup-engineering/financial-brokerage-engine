@@ -42,20 +42,29 @@ function programs(state,at) {
 function contrast(q,h) {
   const words=r=>r.claim.split('may reflect ').at(-1).split('.')[0].toLowerCase().match(/[a-z]{4,}/gu)??[];
   const other=words(q.rivals.find(r=>r!==h));
-  return [...new Set(words(h).filter(w=>!other.includes(w)))].slice(0,2);
+  const terms=[...new Set(words(h).filter(w=>!other.includes(w)))].slice(0,2);
+  return q.rivals.some(r=>r.query.toLowerCase().trim()===terms.join(' '))?[]:terms;
+}
+
+// A publisher survey and a focused search both issue the two driver
+// queries. Give new terms their own coverage clock. A different decision
+// rule never permits another fetch of the same evidence.
+function windows(q) {
+  return q.searches??(q.followUp?{driver:{ready:q.revisit,through:q.followUp.through}}:{});
 }
 
 function opportunities(s,pairs,at,methods) {
   const jobs=[];
   for(const q of s.pending) {
     if(q.topic || q.researchSignal || !(q.at<at && at<q.market.close) || q.rivals?.length!==2) continue;
-    const ready=q.followUp ? q.revisit : Math.min(q.revisit??Infinity,q.at+day);
-    if(ready>at) continue;
+    const clocks=windows(q);
     const {impact,reason}=relevance(q,at);
     if(!Number.isFinite(impact)) continue;
     for(const program of methods) {
       const {method,scope,terms}=program;
+      if((clocks[terms]?.ready??Math.min(q.revisit??Infinity,q.at+day))>at) continue;
       if(terms==='contrast' && q.rivals.some(h=>!contrast(q,h).length)) continue;
+      if(scope==='Survey' && (clocks.broad?.ready>at || !q.searches && q.followUp?.queries.length>2 && q.revisit>at)) continue;
       const broad=scope==='Survey';
       jobs.push({q,reason,program,option:{id:method+'/'+q.id,question:q.id,method,
         impact:broad?impact:impact*0.8,expense:broad?0.025:0.012,
@@ -74,15 +83,19 @@ function opportunities(s,pairs,at,methods) {
 async function survey(s,q,at,read,program,id) {
   const {method,scope,terms,rule}=program;
   const observation={...q,at,rivals:q.rivals.map(h=>({...h,leads:[]}))};
-  const since=q.followUp?.through??q.at;
+  const clocks=windows(q);
+  if(!q.searches && q.followUp?.queries.length>2) clocks.broad={ready:q.revisit};
+  const since=clocks[terms]?.through??q.at;
   const search={cycles:s.cycles,providers:structuredClone(s.providers)};
   await investigatePublishers(search,observation,read,{focused:scope==='Focused',since,
     termsFor:terms==='contrast'?h=>contrast(observation,h):undefined});
   const {topics,publishers,queries}=observation;
   const complete=queries.length>0 && queries.every(r=>!r.failed && r.at>=at && r.at<q.market.close);
   const leads=observation.rivals.map(h=>h.leads);
-  q.followUp={at:observation.at,through:complete?at:since,topics,publishers,queries,leads,graph:relationships(observation)};
-  q.revisit=observation.at+(complete?day:3600000);
+  const ready=observation.at+(complete?day:3600000),through=complete?at:since;
+  q.searches={...clocks,[terms]:{ready,through}};
+  if(scope==='Survey') q.searches.broad={ready};
+  q.followUp={at:observation.at,method,through,topics,publishers,queries,leads,graph:relationships(observation)};
   if(!complete) return {status:'Incomplete survey',yield:0};
   s.providers=search.providers;
   registerTopic(s,observation);
@@ -125,7 +138,7 @@ export async function commission(s,pairs,at,read,archive) {
   // Reserve capacity for the remaining venue collectors. The cap counts
   // journaled source calls, including failures, not transport-level retries.
   const available=read.remaining?.()??320;
-  const tiers=[1,2,3].map(analyses=>({analyses,requests:Math.min(analyses*3,Math.max(0,available-33)),
+  const tiers=[1,2,3].map(analyses=>({analyses,requests:Math.min(Math.max(4,analyses*3),Math.max(0,available-33)),
     inference:Number(Boolean(read.infer)&&available>32)}));
   const options=jobs.map(({option})=>{
     const scores=state.scores.filter(r=>r.at<at && r.method===option.method);
