@@ -98,7 +98,7 @@ function shortlist(s,lab,at) {
   }
   return rows.sort((a,b)=>b.value.score-a.value.score||a.key.localeCompare(b.key));
 }
-function panel(q,archive) {
+export function panel(q,archive) {
   const data=archive(q.source);
   const p=statementPanel({at:q.at,data},q.cik,q.filing);
   if(p?.events.length===18 && p.events.at(-1).growth===q.baseline) return p;

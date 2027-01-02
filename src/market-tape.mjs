@@ -5,9 +5,9 @@ import { setTimeout as wait } from 'node:timers/promises';
 const encode = value => Buffer.from(JSON.stringify(value));
 const check = (ok, error) => { if (!ok) throw new Error(error); };
 const MiB = 1048576;
-// Version 42 pins the peer research snapshot before allocating work. Prior recordings
+// Version 43 adds assigned filing and delayed entry experiments. Prior recordings
 // retain their sealed observations and original request order.
-const format = 42;
+const format = 43;
 const modelEndpoint='http://127.0.0.1:18174/v1/chat/completions';
 
 // The only non-GET resource is a local, credential-free inference call.

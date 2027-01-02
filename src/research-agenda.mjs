@@ -1,3 +1,4 @@
+import { programJob,enroll,runProgram } from './issuer-programs.mjs';
 import { learnReturns,registerResearch } from './research-returns.mjs';
 import { planResearch,synthesizeMethods } from '@red-cup-engineering/computer-system-platform/research-allocation';
 import { decisionGap,tryTransfer } from './issuer-transfer.mjs';
@@ -133,7 +134,11 @@ export async function commission(s,pairs,at,read,archive) {
   if(state.latest?.at>at) throw Error('research-clock-regressed');
   state.memory=learnReturns(state,read.project??'local',at);
   const methods=programs(state,at);
-  const jobs=opportunities(s,pairs,at,methods);
+  const experiment=archive&&programJob(s,at,read);
+  const busy=new Set((state.open??[]).filter(x=>x.blockId).map(x=>x.trial.question));
+  if(experiment) for(const q of [experiment.q,experiment.control]) busy.add(q.id);
+  const jobs=opportunities(s,pairs,at,methods).filter(j=>!busy.has(j.q.id));
+  if(experiment) jobs.push(experiment);
   const byId=new Map(jobs.map(j=>[j.option.id,j]));
   // Reserve capacity for the remaining venue collectors. The cap counts
   // journaled source calls, including failures, not transport-level retries.
@@ -150,7 +155,7 @@ export async function commission(s,pairs,at,read,archive) {
   const {budget,tier,projects,estimates}=plan;
   const used={analyses:0,requests:0,inference:0},results=[];
   for(const pick of plan.selected) {
-    const {q,reason,pair,program}=byId.get(pick.id);
+    const job=byId.get(pick.id),{q,reason,pair,program}=job;
     const id=digest(['research-v1',pick.id,at]);
     const spent={requests:0,inference:0},sources=[];
     const remaining=read.remaining?.();
@@ -163,23 +168,27 @@ export async function commission(s,pairs,at,read,archive) {
     };
     used.analyses++;
     let result;
-    if(pair) {
+    if(job.assignment) result=await runProgram(s,job,at,meter('requests',read),meter('inference',read.infer),archive);
+    else if(pair) {
       const status=await tryTransfer(s.transfers,pair,at,meter('inference',read.infer),archive);
       result={status,yield:Number(status==='Registered')};
     } else result=await survey(s,q,at,meter('requests',read),program,id);
     if(remaining!==undefined && remaining-read.remaining()!==spent.requests+spent.inference)
       throw Error('research-receipt-count');
-    const received=pair?(spent.inference?s.transfers.last.received:at):q.followUp.at;
+    const received=result.received??(pair?(spent.inference?s.transfers.last.received:at):q.followUp.at);
     const row={id,at:received,method:pick.method,yield:result.yield};
-    registerResearch(s,q,{...row,spent},at,result.weight,
+    registerResearch(s,q,{...row,spent,experiment:result.block},at,result.weight,
       pair && result.status==='Registered'?s.transfers.open.find(t=>t.key===pair.key):undefined);
+    if(job.assignment) registerResearch(s,job.control,{...row,id:job.assignment.id,experiment:result.block,
+      spent:{requests:0,inference:0}},at);
     state.receipts=[...state.receipts,row].slice(-96);
     state.runs++;
-    results.push({...row,asset:q.asset,question:q.question,subject:q.id,reason,spent,
+    results.push({...row,asset:q.asset,question:result.question??q.question,subject:q.id,reason,spent,assignment:job.assignment?.id,
       status:result.status,points:pick.points,priorAttempts:pick.n,sources,reservation:pick.cost});
   }
   const next=plan.deferred.find(d=>!plan.selected.some(p=>p.question===d.question));
   state.latest={at,budget,tier,projects,estimates,programs:methods.map(m=>m.method),reserved:plan.reserved,used,eligible:plan.eligible,results,
     deferred:next && {asset:byId.get(next.id).q.asset,method:next.method,points:next.points}};
   if(results.length) state.lastWork=state.latest;
+  if(read.infer) enroll(s,at,archive,read.project);
 }

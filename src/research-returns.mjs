@@ -1,3 +1,4 @@
+import {compareActions} from '@red-cup-engineering/computer-system-platform/research-program';
 import {researchMemory,readResearchMemory} from '@red-cup-engineering/computer-system-platform/research-allocation';
 import {markDecision,registerDecision} from './method-book.mjs';
 
@@ -22,6 +23,27 @@ function record(state,assignment,at,status,trial) {
     result.control=10000*rows.original.net/capital;
     result.stressed=10000*(rows.researched.stress-rows.original.stress)/capital-cost;
   }
+  if(assignment.blockId) {
+    const study=state.study;
+    const pair=study.blocks.find(b=>b.assignment.id===assignment.blockId);
+    const arm={id:assignment.arm,at};
+    pair.arms.push(arm);
+    if(status==='measured') arm.value=result.value-cost;
+    if(arm.id===pair.assignment.control) return;
+    if(status==='measured') {
+      const {rows,capital}=trial;
+      const waiting=rows.waiting && 10000*rows.waiting.net/capital;
+      pair.actions=compareActions({immediate:result.control,research:result.value,cost,waiting});
+      const source=pair.discovery.receipt;
+      if(source?.usable && pair.accepted) {
+        const observed=study.providers.find(r=>r.source===source.source && r.at===source.at);
+        // Marginal effect against the filing-only policy, including the
+        // extra request for this publisher, on the same quote path.
+        const net=(result.value-10000*rows.numerical.net/capital-.1)/terms.scale;
+        if(observed) Object.assign(observed,{net,scoredAt:at});
+      }
+    }
+  }
   state.outcomes=[...(state.outcomes??[]),result].slice(-512);
   state.recent=[...(state.recent??[]),{...assignment,result,trial}].slice(-16);
 }
@@ -35,18 +57,29 @@ export function registerResearch(s,q,row,decision,weight,transfer) {
   const assignment={method,id,asset:q.asset,decided:decision,cost,received:at};
   const binary=q.market.strike!=null;
   const [original,other]=q.rivals.map(h=>binary?h.probability:q.baseline+h.forecast);
-  let researched=original;
-  if(transfer && !transfer.test.reasons.length) {
+  const {experiment}=row;
+  let researched=original,numerical=original;
+  if(experiment) {
+    assignment.blockId=experiment.assignment.id;
+    assignment.arm=q.id;
+    if(q.id===experiment.assignment.treated && experiment.accepted) {
+      const growth=q.baseline+experiment.prediction;
+      const errors=experiment.test.predictions.map(r=>r.actual-r.prediction);
+      const value=binary?(1+errors.filter(err=>(1+growth+err)*q.base>q.market.strike).length)/(2+errors.length):growth;
+      numerical=(original+value)/2;
+      researched=experiment.discovery.receipt?.usable?(numerical+value)/2:numerical;
+    }
+  } else if(transfer && !transfer.test.reasons.length) {
     const growth=transfer.test.future.a.y;
     researched=binary?Number((1+q.baseline+growth)*q.base>q.market.strike):q.baseline+growth;
   } else if(weight) researched=original+weight*(other-original);
-  if(researched===original) {
+  if(!experiment && researched===original) {
     // Both arms use the same decision rule on every possible later book.
     // The payoff difference is known at receipt, never book it as a trade.
     if(at>decision) record(a,assignment,at,'unchanged');
     return;
   }
-  const trial=registerDecision(q,{key:id,family:method,at:decision,forecasts:{original,researched}},at);
+  const trial=registerDecision(q,{key:id,family:method,at:decision,forecasts:experiment?{original,numerical,researched}:{original,researched}},at);
   if(!trial || (a.open??[]).length>=24) {
     if(at>decision) record(a,assignment,at,'missing');
     return;
@@ -70,14 +103,23 @@ export async function observeResearch(s,at,read,quote,open) {
     x.trial.deadline-y.trial.deadline||(x.trial.checked??0)-(y.trial.checked??0));
   for(const item of queue) {
     const p=item.trial,q=pending.get(p.question);
-    if(at<=p.at || at<p.due || p.checked>=at) continue;
+    const delayed=p.wait && !p.wait.entry && at>=p.wait.due && at<p.wait.deadline;
+    if(at<=p.at || (!delayed && at<p.due) || p.checked>=at) continue;
     if(!q || at>=p.deadline) Object.assign(p,{done:at,incomplete:true,status:'Missing later market'});
     else if(open && capacity && (read.remaining?.()??320)>=35) {
       capacity--;
       p.checked=at;
       let book;
       try {book=await quote(q);} catch {p.status='Book unavailable';}
-      if(book) markDecision(p,book,at);
+      if(book && delayed) {
+        if(p.binary || (book.source!==p.entry.source && book.traded>p.entry.traded))
+          markDecision(p.wait,book,at);
+      } else if(book) {
+        const baseline=item.blockId&&!p.entry?{...p,fair:{original:p.fair.original}}:undefined;
+        markDecision(p,book,at);
+        if(baseline && p.entry) p.wait={...baseline,at:p.entry.at,due:p.entry.at+10*minute,
+          deadline:p.entry.at+25*minute};
+      }
     }
     if(!p.done) continue;
     const {trial,...assignment}=item;

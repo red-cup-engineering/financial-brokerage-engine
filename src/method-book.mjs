@@ -77,6 +77,11 @@ function finish(p,exit,settled) {
   const rows={};
   for(const [method,side] of Object.entries({...p.sides,benchmark:'buy'}))
     rows[method]=payoff(p,exit,settled,side);
+  if(p.wait?.entry && exit.at>p.wait.entry.at && (p.binary ||
+    exit.source!==p.wait.entry.source && exit.traded>p.wait.entry.traded)) {
+    rows.waiting=payoff(p.wait,exit,false,p.wait.sides.original);
+    p.capital=Math.max(p.capital,p.wait.capital);
+  }
   return Object.assign(p,{rows,done:exit.at,exit,status:settled?'Final payout':'Later bid'});
 }
 
