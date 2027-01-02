@@ -1,3 +1,5 @@
+import {opportunity} from './event-study.mjs';
+import {exitsFor} from './release-study.mjs';
 import {conditionScreens,exposureId} from './conditions.mjs';
 import {diagnosis,minimum,sample} from './edge.mjs';
 import {digest,unit} from './experiment.mjs';
@@ -46,10 +48,48 @@ export function airportLinks(traffic,sites,candidates,places) {
   return candidates.map(c=>bySymbol.get(c.symbol)??c);
 }
 
+// Keep short, attributable operational passages. A generic word such as
+// "disruption" or a reference to corporate jet expenses is insufficient.
+const aviationChannel=/\b(?:air (?:freight|cargo|passenger|transportation|travel demand)|passenger (?:revenue|traffic)|commercial airlines?|flight (?:schedules?|routings?|delays?|cancellations?)|airline operations)\b/iu;
+const regionalPower=/\b(?:ERCOT|Texas)\b[^.!?]{0,100}\b(?:electricity|power|generation|grid|megawatts?)\b|\b(?:electricity|power|generation|grid|megawatts?)\b[^.!?]{0,100}\b(?:Texas|ERCOT)\b/iu;
+
+export function operatingChannels(text) {
+  const list=[];
+  for(const [asset,pattern] of [['Airports',aviationChannel],['Dispatch',regionalPower]]) {
+    const match=pattern.exec(text);
+    if(!match) continue;
+    const excerpt=text.slice(Math.max(0,match.index-85),match.index+match[0].length+85);
+    if(!/\b(?:divested|discontinued|formerly|no longer)\b/iu.test(excerpt)) list.push({asset,text:excerpt});
+  }
+  return list;
+}
+
+export function operatingLinks(source,candidates,documents) {
+  const byIssuer=new Map();
+  for(const doc of documents) for(const passage of doc.channels)
+    if(passage.asset===source.asset) byIssuer.set(doc.cik,passage);
+  return candidates.map(c=>{
+    const witness=byIssuer.get(c.cik);
+    return witness?{...c,passages:[witness,...c.passages??[]]}:c;
+  });
+}
+
 // Station-specific evidence, reported transmission channels and measured
 // responses compete. A word like "weather" cannot link two distant markets.
 function transmission(source,c,terms,hit) {
   if(c.mechanism) return c.mechanism;
+  if(source.traffic) {
+    if(c.cik && /\b(?:air ?lines?|airways)\b/iu.test(c.subject)) return 'Airline traffic proxy from issuer name';
+    if(c.cik && hit && aviationChannel.test(hit.text)) return 'Disclosed air traffic or freight channel';
+    if(!c.cik && /\b(?:airports?|airlines?|flights?|air passengers?)\b/iu.test(c.subject)) return 'Air traffic named in contract';
+    return;
+  }
+  if(source.asset==='Dispatch' && c.cik) {
+    if(hit && regionalPower.test(hit.text)) return 'Disclosed regional power exposure';
+    if(c.sector==='Utilities' && /\b(?:electric|power|energy)\b/iu.test(c.subject))
+      return 'Utility industry proxy only, Texas exposure unverified';
+    return;
+  }
   if(source.grid) {
     if(source.asset==='Dispatch' && c.region==='TX' && c.city)
       return 'Texas wind and solar output could signal local weather';
@@ -191,6 +231,27 @@ export function responses(observations,blocks,cutoff=Infinity) {
   return out;
 }
 
+// When even perfect timing would have failed, ask whether the price
+// response is slower. Freeze a separate relationship identity, so the
+// short series cannot count toward either learning or proving the long one.
+function extend(source,prior,key) {
+  const exits=exitsFor(source.asset);
+  if(exits.at(-1)!==210000) return;
+  const id=JSON.stringify(['slow',key]);
+  const existing=prior.get(id)?.at(-1)?.link.extension;
+  if(existing) return existing;
+  const group=prior.get(key);
+  if(!group || group.length<12) return;
+  const rows=sample(group,{feed:source.feed,received:Infinity},exits)
+    .filter(r=>r.id && !r.missing && r.horizons.every(h=>h.later)).slice(-12);
+  if(rows.length!==12 || !rows.every(r=>{
+    const best=opportunity(r);
+    return best!==null && best<=0;
+  })) return;
+  return {key:id,original:key,windows:rows.length,through:rows.at(-1).received,
+    observations:digest(rows.map(r=>r.id))};
+}
+
 export function shortlist(source,candidates,history,number,slots=2,signals=new Map(),days={},screens=new Map()) {
   const vocabulary=words(source.topic+' '+source.feed);
   const prior=new Map();
@@ -202,15 +263,19 @@ export function shortlist(source,candidates,history,number,slots=2,signals=new M
   const epoch=Math.floor((number-1)/10);
   const frequencies=new Map();
   const ranked=candidates.map(candidate=>{
-    const {key,sector,subject,passages=[]}=candidate;
+    const {sector,subject,passages=[]}=candidate;
+    const extension=extend(source,prior,candidate.key);
+    const key=extension?.key??candidate.key;
     const match=text=>[...words(text)].filter(w=>vocabulary.has(w));
     const direct=match(candidate.cik?sector:subject+' '+sector);
     const response=signals.get(candidate.rule);
-    const hits=passages.map(p=>({...p,terms:match(p.text)})).filter(p=>p.terms.length)
+    const evidence=source.traffic?passages.filter(p=>aviationChannel.test(p.text)):
+      source.asset==='Dispatch'?passages.filter(p=>regionalPower.test(p.text)):passages;
+    const hits=evidence.map(p=>({...p,terms:match(p.text)})).filter(p=>p.terms.length || p.asset===source.asset)
       .sort((a,b)=>b.terms.length-a.terms.length);
-    const hit=hits[0],terms=[...new Set([...direct,...(hit?.terms??[])])];
+    const hit=hits.find(p=>p.asset===source.asset)??hits[0],terms=[...new Set([...direct,...(hit?.terms??[])])];
     for(const term of terms) frequencies.set(term,(frequencies.get(term)??0)+1);
-    const support=(hit?2:0)+(response?.strength??0)*12;
+    const support=(hit?.asset && hit.asset===source.asset?6:hit?2:0)+(response?.strength??0)*12;
     const mechanism=transmission(source,candidate,terms,hit);
     const record=track(prior.get(key)??[],Math.max(1,prior.size),days[JSON.stringify(['exposure',source.feed,key])],screens.get(exposureId(source.feed,key)));
     const reason=diagnosis(prior.get(key)??[]);
@@ -222,8 +287,8 @@ export function shortlist(source,candidates,history,number,slots=2,signals=new M
     const replicating=windows>0 && windows<minimum+8 && record.miss<=record.trials/2;
     const failed=(windows>=minimum+8 || record.trials>=6 && record.miss>record.trials/2) && !record.gain;
     const priority=record.gain>0?1000+record.gain:failed?-record.trials:
-      support+(replicating?32+windows:0)+Number(record.trials>0)/4-record.miss/(record.trials+1);
-    const link={key,sector,subject,terms,response,mechanism,reason,
+      support+(replicating?32+windows:extension?32:0)+Number(record.trials>0)/4-record.miss/(record.trials+1);
+    const link={key,sector,subject,terms,response,mechanism,reason,...(extension && {extension}),
       ...(candidate.airport && {airport:candidate.airport,registry:candidate.registry}),
       exposure:candidate.place?.code?candidate.place:undefined,witness:candidate.place?.source??hit?.source,
       excerpt:candidate.place?.excerpt??hit?.text.slice(0,240),

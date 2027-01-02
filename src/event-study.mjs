@@ -76,8 +76,8 @@ export function observe(cache,q) {
 // Decide which fast observations deserve scarce book captures. Historical
 // best-side, best-exit returns are an upper bound for acquisition ONLY.
 // They never set a side, estimate a profit or enter a forecast as a field.
-function opportunity(row) {
-  const results=row.horizons.flatMap(h=>Object.values(h.sides));
+export function opportunity(row) {
+  const results=row.horizons.flatMap(h=>[h.sides,...Object.values(h.later??{})].flatMap(s=>Object.values(s)));
   const measured=results.filter(q=>q.filled && !q.reason && Number.isFinite(q.stress));
   return measured.length?Math.max(...measured.map(q=>q.stress)):null;
 }

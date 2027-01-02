@@ -82,8 +82,8 @@ export function expect(source,row,recent,season=[]) {
   return {estimates,surprises};
 }
 
-export const exitsFor=asset=>['BTC','ETH'].includes(asset)?[32000,60000,120000]:
-  ['NewYork','Texas','Weather','Sectors','Dispatch','Airports'].includes(asset)?[32000,90000,210000]:[32000,300000,1800000];
+export const exitsFor=(asset,link)=>['BTC','ETH'].includes(asset)?[32000,60000,120000]:
+  !link?.extension && ['NewYork','Texas','Weather','Sectors','Dispatch','Airports'].includes(asset)?[32000,90000,210000]:[32000,300000,1800000];
 
 // Only predictions made before entry are evidence for a source. Time
 // blocks group repeated events. They cannot certify a searched strategy.
