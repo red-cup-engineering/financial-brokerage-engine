@@ -1,3 +1,4 @@
+import { observeResearch } from './research-returns.mjs';
 import { evaluateMethods } from './method-book.mjs';
 import { factsUrl } from '@red-cup-engineering/issuer-research-media-service/economic-drivers';
 import { prefix,sessions,stockFrame,dailyVolume } from './equity-evidence.mjs';
@@ -77,6 +78,7 @@ export function settlePolicies(lab,t,outcome) {
 const account=()=>({realized:0,high:0,drawdown:0,skipped:0});
 export async function observePolicies(s,at,read,archive,quote,open=true,daily) {
   const lab=s.transfers;
+  await observeResearch(s,at,read,quote,open);
   await evaluateMethods(s,at,read,quote,open);
   if(!lab?.open.length || !quote) return;
   const log=lab.policies??={original:account(),screened:account(),scored:0,incomplete:0,reserved:0};

@@ -1,4 +1,5 @@
-import { allocateResearch } from '@red-cup-engineering/computer-system-platform/research-allocation';
+import { learnReturns,registerResearch } from './research-returns.mjs';
+import { planResearch,synthesizeMethods } from '@red-cup-engineering/computer-system-platform/research-allocation';
 import { decisionGap,tryTransfer } from './issuer-transfer.mjs';
 import { investigatePublishers } from './publisher-research.mjs';
 import { registerTopic } from './topic-study.mjs';
@@ -21,7 +22,30 @@ function relevance(q,at) {
     urgent>0.5?'Approaching resolution':gap?'Competing valuations':'Competing sales estimates'};
 }
 
-function opportunities(s,pairs,at) {
+// Search terms come from the distinguishing words of this particular
+// economic claim. Broader searches can discover publishers as well.
+// Allow one-publisher leads to tilt a shadow price only in probe programs.
+function programs(state,at) {
+  const receipts=state.receipts.filter(r=>r.at<at && at-r.at<3*day);
+  const failed=receipts.length>=4 && receipts.slice(-4).every(r=>r.yield<1) ||
+    state.memory.methods.some(r=>r.blocks>=3 && r.net<=0);
+  return synthesizeMethods({scope:['Focused','Survey'],terms:['driver','contrast'],rule:['confirm','probe']},
+    ({scope,terms,rule})=>{
+      const original=terms==='driver' && rule==='confirm';
+      const method=original?scope:[scope,terms,rule].join(' ');
+      const tested=state.memory.methods.some(r=>r.method===method && r.net>0);
+      if(!original && !failed && !tested) return;
+      return {method,scope,terms,rule};
+    });
+}
+
+function contrast(q,h) {
+  const words=r=>r.claim.split('may reflect ').at(-1).split('.')[0].toLowerCase().match(/[a-z]{4,}/gu)??[];
+  const other=words(q.rivals.find(r=>r!==h));
+  return [...new Set(words(h).filter(w=>!other.includes(w)))].slice(0,2);
+}
+
+function opportunities(s,pairs,at,methods) {
   const jobs=[];
   for(const q of s.pending) {
     if(q.topic || q.researchSignal || !(q.at<at && at<q.market.close) || q.rivals?.length!==2) continue;
@@ -29,9 +53,11 @@ function opportunities(s,pairs,at) {
     if(ready>at) continue;
     const {impact,reason}=relevance(q,at);
     if(!Number.isFinite(impact)) continue;
-    for(const method of ['Survey','Focused']) {
-      const broad=method==='Survey';
-      jobs.push({q,reason,option:{id:method+'/'+q.id,question:q.id,method,
+    for(const program of methods) {
+      const {method,scope,terms}=program;
+      if(terms==='contrast' && q.rivals.some(h=>!contrast(q,h).length)) continue;
+      const broad=scope==='Survey';
+      jobs.push({q,reason,program,option:{id:method+'/'+q.id,question:q.id,method,
         impact:broad?impact:impact*0.8,expense:broad?0.025:0.012,
         cost:{analyses:1,requests:broad?4:2},until:q.market.close}});
     }
@@ -45,11 +71,13 @@ function opportunities(s,pairs,at) {
   return jobs;
 }
 
-async function survey(s,q,at,read,method,id) {
+async function survey(s,q,at,read,program,id) {
+  const {method,scope,terms,rule}=program;
   const observation={...q,at,rivals:q.rivals.map(h=>({...h,leads:[]}))};
   const since=q.followUp?.through??q.at;
   const search={cycles:s.cycles,providers:structuredClone(s.providers)};
-  await investigatePublishers(search,observation,read,{focused:method==='Focused',since});
+  await investigatePublishers(search,observation,read,{focused:scope==='Focused',since,
+    termsFor:terms==='contrast'?h=>contrast(observation,h):undefined});
   const {topics,publishers,queries}=observation;
   const complete=queries.length>0 && queries.every(r=>!r.failed && r.at>=at && r.at<q.market.close);
   const leads=observation.rivals.map(h=>h.leads);
@@ -65,8 +93,10 @@ async function survey(s,q,at,read,method,id) {
   const index=leads.findIndex((rows,i)=>rows.length>=2 && !leads[1-i].length);
   if(index>=0) {
     q.researchSignal={id,method,at:observation.at,index,sources:leads[index]};
-    return {status:'Prediction registered',yield:1};
+    return {status:'Prediction registered',yield:1,weight:index};
   }
+  if(rule==='probe' && leads[1].length===1 && !leads[0].length)
+    return {status:'Testing a tentative lead',yield:0.25,weight:0.25};
   if(q.topic) return {status:'Topic registered',yield:0.7};
   return leads.some(rows=>rows.length) ? {status:'New leads',yield:0.25} : {status:'No new leads',yield:0};
 }
@@ -88,22 +118,26 @@ export async function commission(s,pairs,at,read,archive) {
   if(state.version!==1) throw Error('unsupported-research-agenda');
   if(state.latest?.at===at) return;
   if(state.latest?.at>at) throw Error('research-clock-regressed');
-  const jobs=opportunities(s,pairs,at);
+  state.memory=learnReturns(state,read.project??'local',at);
+  const methods=programs(state,at);
+  const jobs=opportunities(s,pairs,at,methods);
   const byId=new Map(jobs.map(j=>[j.option.id,j]));
   // Reserve capacity for the remaining venue collectors. The cap counts
   // journaled source calls, including failures, not transport-level retries.
   const available=read.remaining?.()??320;
-  const budget={analyses:2,requests:Math.min(6,Math.max(0,available-33)),
-    inference:Number(Boolean(read.infer)&&available>32)};
+  const tiers=[1,2,3].map(analyses=>({analyses,requests:Math.min(analyses*3,Math.max(0,available-33)),
+    inference:Number(Boolean(read.infer)&&available>32)}));
   const options=jobs.map(({option})=>{
     const scores=state.scores.filter(r=>r.at<at && r.method===option.method);
     const skill=scores.reduce((v,r)=>v+r.gain,0)/(scores.length+4);
     return {...option,impact:clamp(option.impact*(1+skill))};
   });
-  const plan=allocateResearch({at,options,budget,feedback:state.receipts.filter(r=>at-r.at<3*day)});
+  const plan=planResearch({memory:state.memory,peers:read.peer?[read.peer]:[],ttl:3*day,
+    options,tiers,feedback:state.receipts.filter(r=>at-r.at<3*day)});
+  const {budget,tier,projects,estimates}=plan;
   const used={analyses:0,requests:0,inference:0},results=[];
   for(const pick of plan.selected) {
-    const {q,reason,pair}=byId.get(pick.id);
+    const {q,reason,pair,program}=byId.get(pick.id);
     const id=digest(['research-v1',pick.id,at]);
     const spent={requests:0,inference:0},sources=[];
     const remaining=read.remaining?.();
@@ -119,18 +153,20 @@ export async function commission(s,pairs,at,read,archive) {
     if(pair) {
       const status=await tryTransfer(s.transfers,pair,at,meter('inference',read.infer),archive);
       result={status,yield:Number(status==='Registered')};
-    } else result=await survey(s,q,at,meter('requests',read),pick.method,id);
+    } else result=await survey(s,q,at,meter('requests',read),program,id);
     if(remaining!==undefined && remaining-read.remaining()!==spent.requests+spent.inference)
       throw Error('research-receipt-count');
     const received=pair?(spent.inference?s.transfers.last.received:at):q.followUp.at;
     const row={id,at:received,method:pick.method,yield:result.yield};
+    registerResearch(s,q,{...row,spent},at,result.weight,
+      pair && result.status==='Registered'?s.transfers.open.find(t=>t.key===pair.key):undefined);
     state.receipts=[...state.receipts,row].slice(-96);
     state.runs++;
     results.push({...row,asset:q.asset,question:q.question,subject:q.id,reason,spent,
       status:result.status,points:pick.points,priorAttempts:pick.n,sources,reservation:pick.cost});
   }
   const next=plan.deferred.find(d=>!plan.selected.some(p=>p.question===d.question));
-  state.latest={at,budget,reserved:plan.reserved,used,eligible:plan.eligible,results,
+  state.latest={at,budget,tier,projects,estimates,programs:methods.map(m=>m.method),reserved:plan.reserved,used,eligible:plan.eligible,results,
     deferred:next && {asset:byId.get(next.id).q.asset,method:next.method,points:next.points}};
   if(results.length) state.lastWork=state.latest;
 }

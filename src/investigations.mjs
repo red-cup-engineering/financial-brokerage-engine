@@ -208,7 +208,7 @@ export function inquiryReport(s) {
   if(!s) return;
   const {cycles,started,tests,failures,status,missed}=s;
   const a=s.agenda;
-  const allocation=a && {...a.latest,runs:a.runs,scored:a.scores.length,lastWork:a.latest.results.length?undefined:a.lastWork};
+  const allocation=a && {...a.latest,memory:a.memory,waiting:a.open?.length??0,runs:a.runs,scored:a.scores.length,lastWork:a.latest.results.length?undefined:a.lastWork};
   return {cycles,started,tests,failures,status,missed,allocation,network:networkReport(s.network),transfers:transferReport(s.transfers),values:valueReport(s.values),paths:pathReport(s.paths),lab:disclosureReport(s.lab),experiments:s.pending.filter(q=>q.screen && q.external).slice(-12).map(q=>({
       asset:q.asset,at:q.external.at,status:!q.external.qualified?'Historical checks failed':q.external.execution?.status??(q.external.plan?'Awaiting later quote':q.quoteCheck?.status??'Awaiting market'),
       netMicros:q.external.exit?.netMicros,incomplete:q.external.exit?.incomplete})),authority:'simulation only',open:s.pending.length,

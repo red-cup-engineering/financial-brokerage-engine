@@ -5,9 +5,9 @@ import { setTimeout as wait } from 'node:timers/promises';
 const encode = value => Buffer.from(JSON.stringify(value));
 const check = (ok, error) => { if (!ok) throw new Error(error); };
 const MiB = 1048576;
-// Version 41 allocates research before acquisition. Prior recordings
+// Version 42 pins the peer research snapshot before allocating work. Prior recordings
 // retain their sealed observations and original request order.
-const format = 41;
+const format = 42;
 const modelEndpoint='http://127.0.0.1:18174/v1/chat/completions';
 
 // The only non-GET resource is a local, credential-free inference call.
@@ -163,6 +163,8 @@ async function step(tape, adapter, job, ctx) {
       throw error;
     }
   }
+  read.project=adapter.id;
+  read.peer=job==='sample'?ctx.access.peer:undefined;
   read.sent=()=>pages.at(-1)?.sent;
   read.remaining=()=>320-pages.length;
   read.infer=async call=>{
@@ -184,7 +186,7 @@ async function step(tape, adapter, job, ctx) {
     const output = encode(result);
     const id = save(tape,output);
     const record = encode({ version: format, venue: adapter.id, job, seq: prev.seq + 1, previous: prev.id,
-      at, time, feeds, pages, discovery: job === 'discover' ? time : prev.discovery,
+      at, time, feeds, peer:read.peer, pages, discovery: job === 'discover' ? time : prev.discovery,
       sample: job === 'sample' ? time : prev.sample, catalog: job === 'discover' ? id : prev.catalog,
       state: job === 'sample' ? id : prev.state });
     const projection=adapter.events && job==='sample'?save(tape,encode(eventInputs(result))):prev.projection;
@@ -229,6 +231,8 @@ export async function verifyTape({ file, adapter }) {
       try { return { data: format === 'bytes' ? readBlob(tape.root,p.id) : load(tape,p.id), at: p.at, id: p.id }; }
       catch (err) { bad = true; throw err; }
     };
+    read.project=adapter.id;
+    read.peer=r.peer;
     read.sent=()=>r.pages[i-1]?.sent;
     read.remaining=()=>320-i;
     read.infer=async call=>{

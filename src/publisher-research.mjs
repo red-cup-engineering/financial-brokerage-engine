@@ -64,7 +64,7 @@ export function issuerSurvey(q,read,limit) {
   });
 }
 
-export async function investigatePublishers(s,q,read,{focused=false,since}={}) {
+export async function investigatePublishers(s,q,read,{focused=false,since,termsFor}={}) {
   const {search:pull,queries}=issuerSurvey(q,read,2+q.rivals.length);
   async function search(site,terms=[]) {
     const {rows,receipt}=await pull({site,terms});
@@ -88,7 +88,7 @@ export async function investigatePublishers(s,q,read,{focused=false,since}={}) {
   }
   const seen=[];
   for(const h of q.rivals) {
-    const extra=await search(undefined,[h.query]);
+    const extra=await search(undefined,termsFor?termsFor(h):[h.query]);
     h.leads=[];
     for(const r of [...extra,...stories]) {
       const terms=[...new Set(words(r.title).filter(w=>!common.has(w)))];

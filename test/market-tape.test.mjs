@@ -201,3 +201,22 @@ test('non-JSON publication bytes survive offline replay and cannot be substitute
   adapter.discover = async ({read}) => (await read(url)).data;
   await assert.rejects(verifyTape(task),/source-mismatch/);
 });
+
+test('a replay uses the published peer prior from decision time',async t=>{
+  const file=mkdtempSync(join(tmpdir(),'method-prior-'));
+  t.after(()=>rmSync(file,{recursive:true,force:true}));
+  const adapter={id:'west',origins:['https://public.example'],refresh:86400000,
+    discover:async({read})=>(await read('https://public.example/catalog')).data,
+    sample:async({read})=>({source:(await read('https://public.example/book')).id,
+      project:read.project,prior:read.peer.methods[0].skill}),
+    report:({state})=>state};
+  const peer={project:'east',at:1,methods:[{method:'title',skill:.4}]};
+  const args={file,adapter,access:{peer},clock:()=>1000,fetchImpl:async()=>Response.json({n:1})};
+  const first=await runMarket(args);
+  assert.equal(first.project,'west');
+  assert.equal(first.prior,.4);
+  peer.methods[0].skill=-.3;
+  const second=await runMarket({...args,clock:()=>301000});
+  assert.equal(second.prior,-.3);
+  assert.equal((await verifyTape({file,adapter})).id,second.id);
+});

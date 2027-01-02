@@ -26,6 +26,7 @@
     "./principal-contract": "./src/principal-contract.mjs",
     "./account-observation": "./src/account-observation.mjs",
     "./bars": "./src/bars.mjs",
+    "./research-returns": "./src/research-returns.mjs",
     "./investigations": "./src/investigations.mjs"
   },
   "scripts": {
