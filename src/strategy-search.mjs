@@ -1,9 +1,9 @@
-import { advanceTrial } from '@red-cup-engineering/computer-system-platform/experiments';
+import { createCampaign } from '@red-cup-engineering/computer-system-platform/experiments';
 import { synthesizeRegressionProgram } from '@red-cup-engineering/strategy-program-synthesis-work-lot-service/regression-program';
 import { predictRegressionTree } from '@red-cup-engineering/computer-inference-engine/regression-tree';
 import { evidenceSplit } from './discovery-lineage.mjs';
 import { pairedEvidence, compareProcedures } from './validation.mjs';
-import { successor } from './campaign.mjs';
+import { phases, successor } from './campaign.mjs';
 import { digest, fit, unit } from './experiment.mjs';
 
 // Grammar over adapter-supplied, decision-time facts. The same expression
@@ -237,12 +237,10 @@ export function startSearch(stream) {
   return { stream, total:0, labels:0, attempts:0, screened:0, history:[], groups:[],
     active:null, registryVersion:2, trigger:'initial', action:'Collecting discovery groups' };
 }
-function learn(search,wave,rows) {
-  const { groups } = search;
+function learningGroup(wave,rows,stream) {
   const n = Math.min(design.perGroup,rows.length);
-  groups.push({ at:wave.at,sources:[digest([search.stream,wave.at])], count:wave.count, missing:wave.missing,
-    rows:Array.from({ length:n },(_,i) => rows[Math.floor(i*rows.length/n)]) });
-  if (groups.length > design.window) groups.shift();
+  return { at:wave.at,sources:[digest([stream,wave.at])], count:wave.count, missing:wave.missing,
+    rows:Array.from({ length:n },(_,i) => rows[Math.floor(i*rows.length/n)]) };
 }
 function coverage(w) { return w.count / Math.max(1,w.count+w.missing); }
 const rationale = {
@@ -254,30 +252,18 @@ const rationale = {
   unstable:'Prefer simpler rules with stronger worst-period scores',
   holdout:'Start a new search without fitting to holdout outcomes',
 };
-export function register(search,at,source) {
-  if (search.active || at < search.resumeAt) return;
-  const groups = search.groups.filter(g => g.count >= 3 && coverage(g) >= design.minCoverage);
-  const labels = groups.reduce((n,g) => n+g.rows.length,0);
-  if (groups.length < design.minGroups || labels < design.minLabels) {
-    search.action = `Collect fresh discovery evidence · ${groups.length}/8 groups · ${labels} labels (60 minimum)`;
-    return;
-  }
-  const parent = search.history.at(-1);
-  const recent = search.history.slice(-Math.max(1,search.attempts % design.budget)).map(h => h.name);
-  const proposal = propose(search.stream,groups,recent,search.trigger,undefined,search.attempts+1);
-  if (!proposal) {
-    search.action = 'Wait for variation in new discovery data';
-    return;
-  }
-  const number = ++search.attempts;
-  const alpha = 0.05/(number*(number+1));
-  const horizon = Math.max(holdout,design.block*(4+Math.ceil(-Math.log2(alpha))));
-  search.screened += proposal.board.length;
-  const rule = { stream:search.stream, number, parent:parent?.id ?? null, at, source,
-    objective:'One-hour long-only net P&L after stress versus cash and uniform allocation',
-    rationale:rationale[search.trigger], alpha, design:{ ...design, holdout:horizon, replication:24, shadow:24, eligible:24 }, ...proposal };
-  search.active = { id:digest(rule), ...rule, phase:'validation', validation:[], holdout:[] };
-  search.action = 'Test the frozen rule on new quotes';
+function proposeTrial({stream,groups,recent,number,at,source,parent,trigger}) {
+  const labels=groups.reduce((n,g)=>n+g.rows.length,0);
+  if (groups.length<design.minGroups || labels<design.minLabels)
+    return {action:`Collect fresh discovery evidence · ${groups.length}/8 groups · ${labels} labels (60 minimum)`};
+  const proposal=propose(stream,groups,recent.map(h=>h.name),trigger,undefined,number);
+  if (!proposal) return {action:'Wait for variation in new discovery data'};
+  const alpha=0.05/(number*(number+1));
+  const horizon=Math.max(holdout,design.block*(4+Math.ceil(-Math.log2(alpha))));
+  return {action:'Test the frozen rule on new quotes',screened:proposal.board.length,
+    candidate:{stream,number,parent,at,source,
+      objective:'One-hour long-only net P&L after stress versus cash and uniform allocation',
+      rationale:rationale[trigger],alpha,design:{...design,holdout:horizon,replication:24,shadow:24,eligible:24},...proposal}};
 }
 export function summarize(waves) {
   const sum = key => waves.reduce((n,w) => n+w[key],0);
@@ -295,45 +281,31 @@ function assess(waves,alpha) {
   if (alpha ? evidence.signTail>alpha || !(evidence.lower>0) || !(evidence.bootstrap?.lower>0) : evidence.wins<4) return 'unstable';
   return 'pass';
 }
-export function closeGroup(search,wave,rows,source) {
-  const active = search.active;
-  const decision = active && advanceTrial(active,wave,{
-    previousAt:active.validation.at(-1)?.at ?? 0,
-    stop:row=>row.selectedGap || coverage(row)<design.minCoverage,
-    assess:(sample,phase)=>assess(sample,phase==='holdout'?active.alpha:null),
-    successor
-  });
-  search.total++;
-  search.labels += wave.count;
-  if (!active || active.phase === 'validation') learn(search,wave,rows);
-  if (active) {
-    if (!decision) return;
-    const { verdict, next }=decision;
-    const phase=active.phase, sample=active[phase];
-    if (verdict === 'pass') {
-      active.completed ??= {};
-      active.completed[phase] = { ...summarize(sample),
-        excessDollars:pairedEvidence(sample.map(w=>(w.stress-Math.max(0,w.uniform))/unit),design.block) };
-      active.phase = next.phase;
-      active[active.phase] = [];
-      active.design[active.phase] ??= 24;
-      active.error = Math.sqrt(mean(sample.map(r => r.mse ?? 0)));
-      search.action = next.action;
-      return;
-    }
-    if (next.resumeAt) search.resumeAt = next.resumeAt;
-    search.action = next.action;
-    const outcome = verdict === 'coverage' ? 'inconclusive' : 'rejected';
-    search.history.push({ id:active.id, name:active.model.rule.name, number:active.number,
-      registered:active.at, at:wave.at, phase, outcome, verdict, [phase]:summarize(sample),
-      validation:summarize(active.validation), holdout:summarize(active.holdout) });
-    search.history = search.history.slice(-8);
-    search.trigger = outcome === 'inconclusive' ? 'coverage' :
-      phase === 'holdout' ? 'holdout' : verdict;
-    if (phase !== 'validation' || verdict === 'coverage' || search.attempts % design.budget === 0) search.groups = [];
-    search.active = null;
+const campaign=createCampaign({
+  window:design.window, historyLimit:8, budget:design.budget, initialPhase:'validation', phases,
+  admit:g=>g.count>=3 && coverage(g)>=design.minCoverage,
+  propose:proposeTrial, identify:digest, learningGroup, successor,
+  stop:row=>row.selectedGap || coverage(row)<design.minCoverage,
+  assess:(sample,phase,trial)=>assess(sample,phase==='holdout'?trial.alpha:null),
+  summarize(trial,phase) {
+    const sample=trial[phase];
+    return { summary:{...summarize(sample),
+      excessDollars:pairedEvidence(sample.map(w=>(w.stress-Math.max(0,w.uniform))/unit),design.block)},
+      error:Math.sqrt(mean(sample.map(r=>r.mse??0))) };
+  },
+  revision(active,verdict,step,at) {
+    const {phase}=active;
+    const outcome=verdict==='coverage'?'inconclusive':'rejected';
+    return { reset:verdict==='coverage', trigger:verdict==='coverage'?'coverage':phase==='holdout'?'holdout':verdict,
+      record:{id:active.id,name:active.model.rule.name,number:active.number,registered:active.at,at,phase,outcome,verdict,
+        [phase]:summarize(active[phase]),validation:summarize(active.validation),holdout:summarize(active.holdout)} };
   }
-  register(search,wave.at,source);
+});
+export const register=campaign.register;
+export function closeGroup(search,wave,rows,source) {
+  campaign.observe(search,wave,rows,source);
+  search.total++;
+  search.labels+=wave.count;
 }
 export function searchReport(search) {
   const { active,groups,...report } = search;
