@@ -1,4 +1,4 @@
-import { journal, readBlob, saveBlob } from './journal.mjs';
+import { journal, readEvidence, readBlob, saveBlob } from '@red-cup-engineering/semiotic-eavt-engineering-services-section/journal';
 import { statfsSync } from 'node:fs';
 import { setTimeout as wait } from 'node:timers/promises';
 
@@ -46,7 +46,7 @@ export function eventInputs(state) {
         ({source,quote,traced,owner,cik}))}}};
 }
 
-function load(tape,id) { return JSON.parse(readBlob(tape.root,id)); }
+function load(tape,id) { return readEvidence(tape.root,id); }
 function save(tape,bytes) { return saveBlob(tape.root,bytes); }
 function parse(tape,row,venue) {
   const r = load(tape,row.record);

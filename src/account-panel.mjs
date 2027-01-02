@@ -1,4 +1,4 @@
-import { journal, saveBlob, readBlob } from './journal.mjs';
+import { journal, saveBlob, readBlob } from '@red-cup-engineering/semiotic-eavt-engineering-services-section/journal';
 import { digest } from './experiment.mjs';
 import { observe,portfolioReport } from './portfolio.mjs';
 

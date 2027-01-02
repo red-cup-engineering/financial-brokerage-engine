@@ -1,7 +1,7 @@
 import { requireFinancialAccountAuthority } from '@red-cup-engineering/financial-engine';
 import { sizeTargets, basketRisk } from './allocation.mjs';
 import { digest, protocol, unit } from './experiment.mjs';
-import { journal, saveBlob, readBlob } from './journal.mjs';
+import { journal, saveBlob, readBlob } from '@red-cup-engineering/semiotic-eavt-engineering-services-section/journal';
 
 const programs = { 'kalshi:demo':['binary','contracts'], 'alpaca:paper':['equity','stocks'] };
 const positive = n => Number.isSafeInteger(n) && n > 0;

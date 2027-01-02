@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { journal } from '../src/journal.mjs';
+import { journal } from '@red-cup-engineering/semiotic-eavt-engineering-services-section/journal';
 import { writeFileSync, unlinkSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import { mkdtempSync, rmSync } from 'node:fs';

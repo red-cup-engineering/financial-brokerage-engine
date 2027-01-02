@@ -1,3 +1,4 @@
+import { advanceTrial } from '@red-cup-engineering/computer-system-platform/experiments';
 import { synthesizeRegressionProgram } from '@red-cup-engineering/strategy-program-synthesis-work-lot-service/regression-program';
 import { predictRegressionTree } from '@red-cup-engineering/computer-inference-engine/regression-tree';
 import { evidenceSplit } from './discovery-lineage.mjs';
@@ -296,19 +297,19 @@ function assess(waves,alpha) {
 }
 export function closeGroup(search,wave,rows,source) {
   const active = search.active;
+  const decision = active && advanceTrial(active,wave,{
+    previousAt:active.validation.at(-1)?.at ?? 0,
+    stop:row=>row.selectedGap || coverage(row)<design.minCoverage,
+    assess:(sample,phase)=>assess(sample,phase==='holdout'?active.alpha:null),
+    successor
+  });
   search.total++;
   search.labels += wave.count;
   if (!active || active.phase === 'validation') learn(search,wave,rows);
   if (active) {
-    if (wave.at <= (active.lastClosed ?? 0)) throw Error('non-forward-observation');
-    active.lastClosed = wave.at;
-    if (wave.at <= active.at || wave.at <= (active[active.phase].at(-1)?.at ?? active.validation.at(-1)?.at ?? 0))
-      throw Error('non-forward-observation');
-    const phase = active.phase, sample = active[phase];
-    sample.push(wave);
-    if (sample.length < active.design[phase] && !wave.selectedGap && coverage(wave) >= design.minCoverage) return;
-    const verdict = assess(sample,phase === 'holdout' ? active.alpha : null);
-    const next = successor(phase,verdict,active.number,wave.at);
+    if (!decision) return;
+    const { verdict, next }=decision;
+    const phase=active.phase, sample=active[phase];
     if (verdict === 'pass') {
       active.completed ??= {};
       active.completed[phase] = { ...summarize(sample),

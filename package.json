@@ -13,7 +13,6 @@
     "./source-research": "./src/source-research.mjs",
     "./account-panel": "./src/account-panel.mjs",
     "./account-archive": "./src/account-archive.mjs",
-    "./journal": "./src/journal.mjs",
     "./equity-evidence": "./src/equity-evidence.mjs",
     "./tape": "./src/market-tape.mjs",
     "./strategy-search": "./src/strategy-search.mjs",
@@ -34,6 +33,7 @@
     "test:account-observation": "node --test test/account-observation.test.mjs"
   },
   "dependencies": {
+    "@red-cup-engineering/computer-system-platform": "^0.5.14 || 0.5.14-dev.1",
     "@red-cup-engineering/information-forecasting-computer-systems-engineering-services-section": "0.3.3-dev.0",
     "@red-cup-engineering/economic-engine": "0.1.3-dev.0",
     "@red-cup-engineering/issuer-research-media-service": "0.2.3-dev.0",

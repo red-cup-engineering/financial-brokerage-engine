@@ -1,6 +1,6 @@
 import { classify, withEvidence } from './evidence.mjs';
 import { validatedForecast } from './campaign.mjs';
-import { journal, saveBlob, readBlob } from './journal.mjs';
+import { journal, readEvidence, saveEvidence, saveBlob, readBlob } from '@red-cup-engineering/semiotic-eavt-engineering-services-section/journal';
 import { createHash } from 'node:crypto';
 import { advance, digest, initialState, protocol, summary } from './experiment.mjs';
 
@@ -11,8 +11,8 @@ const check = (ok, reason) => { if (!ok) throw new Error(reason); };
 function head(log,stream,spec,pointer) {
   const row = log.newest(pointer,1).next().value;
   if (!row) return { seq:0,id:null,state:initialState(spec) };
-  const event = JSON.parse(readBlob(log.root,row.record));
-  const state = JSON.parse(readBlob(log.root,row.state));
+  const event = readEvidence(log.root,row.record);
+  const state = readEvidence(log.root,row.state);
   check(event.seq === row.seq && event.stream === stream && event.after === digest(state),'research-head-mismatch');
   return { seq:row.seq,id:row.record,state,captureVersion:event.captureVersion ?? 1 };
 }
@@ -95,7 +95,7 @@ export async function researchTick({ file, scope, adapter, secret, universe, clo
     startedAt, at, captureVersion:adapter.captureVersion, pages, universe, frame, failure, decision: state.decision, after: digest(state) });
   for (const bytes of bodies.values()) saveBlob(file,bytes);
   const id = saveBlob(file,Buffer.from(record));
-  log.append(pointer,{ record:id,state:saveBlob(file,Buffer.from(JSON.stringify(state))) },'superseded-research-run');
+  log.append(pointer,{ record:id,state:saveEvidence(file,state) },'superseded-research-run');
   return { ...summary(state, spec), id, sources: pages.length };
 }
 
@@ -105,7 +105,7 @@ export function researchReport({ file, scope, adapter: { spec } }) {
   const { state, seq, id } = head(log,stream,spec,pointer);
   const recent = [...log.newest(pointer,8)];
   const ticks = recent.map(row => {
-    const { at, frame, pages, failure, decision } = JSON.parse(readBlob(file,row.record));
+    const { at, frame, pages, failure, decision } = readEvidence(file,row.record);
     return { at, sources: pages.length, symbol: frame.quote?.symbol ?? frame.result?.symbol,
       bid: frame.quote?.bid, ask: frame.quote?.ask, reason: decision ?? frame.skip ?? failure ?? null };
   });
@@ -122,7 +122,7 @@ export async function verifyResearch({ file, scope, adapter, environment }) {
   const rows = log.chronological(pointer);
   let previous = null, state = initialState(spec), seq = 0, currentCapture = false;
   for (const row of rows) {
-    const event = JSON.parse(readBlob(file,row.record));
+    const event = readEvidence(file,row.record);
     check(event.previous === previous && event.stream === stream &&
       event.seq === ++seq && row.seq === seq, 'research-chain-break');
     const responses = event.pages.map(p => {
